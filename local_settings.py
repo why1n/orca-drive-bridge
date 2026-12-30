@@ -7,10 +7,18 @@ from pathlib import Path
 
 import yaml
 
-from policy import Block, require, safe_path, small
+from policy import Block, plain, require, safe_path, small
 
 def app_root():
     return Path(sys.executable if getattr(sys, "frozen", False) else __file__).absolute().parent
+
+
+def cli_cmd():
+    return "OrcaDriveBridge-cli.exe" if getattr(sys, "frozen", False) else "start_bridge.bat"
+
+
+def tray_cmd():
+    return "OrcaDriveBridge.exe" if getattr(sys, "frozen", False) else "start_bridge_tray.bat"
 
 
 ROOT = app_root()
@@ -51,7 +59,15 @@ def executable(value, cfg=None):
             if directory.is_absolute() and directory != ROOT and (directory / path).is_file():
                 path = directory / path
                 break
-    return safe_path(path, cfg=cfg)
+    plain(str(path), cfg)
+    require(path.is_absolute() and not str(path).startswith("\\\\")
+            and ".." not in path.parts and ":" not in str(path)[len(path.anchor):]
+            and all(p == p.rstrip(" .") for p in path.parts[1:]), "非法路径")
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError:
+        raise Block("路径不存在") from None
+    return safe_path(resolved, cfg=cfg)
 
 
 def setup():

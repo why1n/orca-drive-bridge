@@ -9,6 +9,7 @@ remote: gdrive
 inbox_id: ''
 outbox_id: ''
 poll_seconds: 60
+max_result_bytes: 65536
 auto_dispatch: false
 auto_upload: false
 blocked_names: ["RestrictedFolder", "DemoVault"]
@@ -20,6 +21,8 @@ projects:
   demo:
     path: '%USERPROFILE%\Projects\demo'
     worktrees: {}  # example: {review: '%USERPROFILE%\Projects\review'}
+    allow_network: false
+    allow_temp_dir: false
 quota_report_enabled: false
 quota_report_interval_minutes: 15
 

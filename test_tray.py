@@ -56,9 +56,9 @@ def test_menu_and_colors(tmp_path):
     app.icon = Icon()
     menu = tray.menu(pystray, app)
     labels = [m.text for m in menu.items if m is not pystray.Menu.SEPARATOR]
-    assert labels == ["立即刷新额度", "暂停轮询", "审核待确认任务", "查看异常任务",
+    assert labels == ["立即更新并上传额度快照", "暂停轮询", "审核待确认任务", "查看异常任务",
                       "重新加载配置", "运行环境体检", "打开运行日志", "打开配置文件", "打开项目目录", "退出"]
-    assert len({image.tobytes() for image in app.images.values()}) == 3
+    assert len({image.tobytes() for image in app.images.values()}) == 4
     assert app.status()[0] == "running"
     app.toggle()
     assert menu.items[1].text == "恢复轮询"
@@ -180,10 +180,13 @@ def test_pause_resume_and_async_quota_when_timer_disabled(offline, monkeypatch):
     assert finished.wait(3)
 
 
-@pytest.mark.parametrize("state,expected", [
-    ("review", "需人工核实"), ("pending", "待审核"), ("ready", "待审核"),
-    ("error", "轮询异常")])
-def test_status_from_real_worker(offline, monkeypatch, state, expected, caplog):
+@pytest.mark.parametrize("state,expected,color", [
+    ("review", "需人工核实", "error"),
+    ("pending", "待审核", "pending"),
+    ("ready", "待审核", "pending"),
+    ("error", "轮询异常", "error"),
+])
+def test_status_from_real_worker(offline, monkeypatch, state, expected, color, caplog):
     app, cfg = offline
     cfg.update(auto_dispatch=False, auto_upload=False)
     changed = threading.Event()
@@ -203,7 +206,7 @@ def test_status_from_real_worker(offline, monkeypatch, state, expected, caplog):
     monkeypatch.setattr(app, "_issue", issue)
     app.worker.start()
     assert changed.wait(3)
-    assert app.status()[0] == "error" and expected in app.icon.title
+    assert app.status()[0] == color and expected in app.icon.title
     assert "private-data" not in caplog.text
 
 
@@ -287,7 +290,7 @@ def test_queued_audit_runs_on_worker_while_paused(offline, monkeypatch):
     app.worker.start()
     app.request("audit")
     assert done.wait(4)
-    assert shown == [("测试任务", "仅供预览", "批准")] and app.paused
+    assert shown == [("测试任务", "仅供预览", "批准", "作废关闭")] and app.paused
 
 
 def test_worker_reloads_and_keeps_good_config_on_error(offline, monkeypatch):
@@ -363,3 +366,102 @@ def test_notification_and_menu_failure_are_contained(offline, caplog):
     tray.guarded(Mock(side_effect=RuntimeError("sensitive detail")))()
     assert not app.stopping and "sensitive detail" not in caplog.text
     assert "通知失败" in caplog.text and "菜单操作失败" in caplog.text
+
+
+@pytest.mark.parametrize("code,output,expected", [
+    (0, b"APPROVED", "approve"),
+    (0, b"CLOSED", "close"),
+    (0, b"", "defer"),
+    (1, b"CLOSED", "defer"),
+])
+def test_isolated_dialog_three_buttons(offline, monkeypatch, code, output, expected):
+    from unittest.mock import MagicMock
+    app, _ = offline
+    proc = MagicMock(returncode=code)
+    proc.communicate.return_value = (output, b"")
+    monkeypatch.setattr(subprocess, "Popen", Mock(return_value=proc))
+    assert app.dialog("demo", "preview", "批准", "作废关闭") == expected
+
+
+def test_reviews_shows_recent_rejected_files(offline, monkeypatch):
+    app, _ = offline
+    db = bridge.database(app.root)
+    shown = []
+    try:
+        db.execute("INSERT INTO rejected(name,task_id,reason,at) VALUES(?,?,?,?)",
+                   ("T-00000009.txt", "T-00000009", "任务包含受限指令", 1700000000.0))
+        monkeypatch.setattr(app, "dialog", lambda *args: shown.append(args) or False)
+        app.action("reviews", None, db)
+        assert len(shown) == 1
+        assert "最近被拒收" in shown[0][0]
+        assert "T-00000009.txt" in shown[0][1] and "受限指令" in shown[0][1]
+    finally:
+        db.close()
+
+
+def test_waiting_duration_shown_with_green_icon(offline):
+    app, cfg = offline
+    db = bridge.database(app.root)
+    try:
+        db.execute(
+            "INSERT INTO jobs(id,state,waiting_since,wait_count) VALUES('T-00000008','waiting',?,2)",
+            (tray.time.time() - 185,))
+        fake_bridge = SimpleNamespace(db=db, cfg=cfg)
+        app.task_status(fake_bridge)
+        color, text = app.status()
+        assert color == "running"
+        assert "T-00000008" in text and "3分钟" in text and "已等2轮" in text
+    finally:
+        db.close()
+
+
+def test_tray_mail_failure_alerts_and_recovery(offline, monkeypatch):
+    app, _ = offline
+    alerts = []
+    monkeypatch.setattr(app, "alert", alerts.append)
+
+    # First transient non-auth error: does not alarm yet.
+    app.mail_result(False, "DELIVERY_FAILED")
+    assert app.status()[0] == "running" and not alerts
+
+    # Second consecutive error: turns red and alerts.
+    app.mail_result(False, "DELIVERY_FAILED")
+    assert app.status()[0] == "error" and "邮件连续失败" in app.status()[1] and len(alerts) == 1
+
+    # Recovery clears status and alert flag.
+    app.mail_result(True, "")
+    assert app.status()[0] == "running" and "邮件" not in app.status()[1]
+
+    # TOKEN_HTTP_400 immediately turns red and alerts with 7-day / --auth-gmail hint.
+    app.mail_result(False, "TOKEN_HTTP_400")
+    assert app.status()[0] == "error" and "Gmail授权失效" in app.status()[1]
+    assert len(alerts) == 2 and "TOKEN_HTTP_400" in alerts[-1] and "--auth-gmail" in alerts[-1]
+
+
+@pytest.mark.parametrize("choice,frozen,expected_launch", [
+    (6, True, True),
+    (6, False, True),
+    (7, True, False),
+])
+def test_missing_config_prompts_wizard_instead_of_red_tray(tmp_path, monkeypatch, choice, frozen, expected_launch):
+    import sys
+    monkeypatch.setattr(sys, "frozen", frozen, raising=False)
+    if frozen:
+        (tmp_path / "OrcaDriveBridge-cli.exe").touch()
+    box = Mock(return_value=choice)
+    popen = Mock()
+    monkeypatch.setattr(tray.ctypes.windll.user32, "MessageBoxW", box)
+    monkeypatch.setattr(tray.subprocess, "Popen", popen)
+    monkeypatch.setattr(tray.Tray, "run", Mock(side_effect=AssertionError("should not enter tray")))
+
+    assert tray.main(tmp_path) == 0
+    box.assert_called_once()
+    if expected_launch:
+        popen.assert_called_once()
+        cmd = popen.call_args.args[0]
+        assert "--init" in cmd
+        if frozen:
+            assert cmd[0].endswith("OrcaDriveBridge-cli.exe")
+        assert popen.call_args.kwargs["creationflags"] & subprocess.CREATE_NEW_CONSOLE
+    else:
+        popen.assert_not_called()

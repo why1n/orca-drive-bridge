@@ -73,7 +73,7 @@ def quota_tool(name, cfg):
     else:
         path = local / "agy/bin/agy.exe"
     if path and path.exists():
-        return safe_path(path, cfg=cfg)
+        return executable(str(path), cfg)
     return executable(name + ".exe", cfg)
 
 

@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 import gmail_api
 from local_settings import smtp_password
 
+last_error = ""
+
 
 def configure(cfg):
     enabled = cfg.setdefault("notify_email_enabled", False)
@@ -71,15 +73,22 @@ def message(address, state, tid="", target="", agent=""):
 
 
 def send(cfg, root, state, tid="", target="", agent=""):
+    global last_error
+    last_error = ""
     try:
         address = cfg["notify_email_to"]
         msg = message(address, state, tid, target, agent)
         if cfg["notify_email_mode"] == "gmail_api":
-            return gmail_api.send(root, cfg, msg)
+            ok = gmail_api.send(root, cfg, msg)
+            if not ok:
+                last_error = gmail_api.last_error or "DELIVERY_FAILED"
+            return ok
         if cfg["notify_email_mode"] != "smtp":
+            last_error = "INVALID_MODE"
             return False
         password = smtp_password(root)
         if not password:
+            last_error = "PASSWORD_MISSING"
             logging.warning("SMTP PASSWORD_MISSING")
             return False
         with TunnelSMTP(cfg["notify_smtp_host"], cfg["notify_smtp_port"], timeout=12,
@@ -88,9 +97,12 @@ def send(cfg, root, state, tid="", target="", agent=""):
             client.send_message(msg)
         return True
     except smtplib.SMTPAuthenticationError:
+        last_error = "AUTH_FAILED"
         logging.warning("SMTP AUTH_FAILED")
     except (OSError, http.client.HTTPException):
+        last_error = "DELIVERY_FAILED"
         logging.warning("SMTP DELIVERY_FAILED")
     except Exception:
+        last_error = "SETTINGS_OR_DELIVERY_FAILED"
         logging.warning("MAIL SETTINGS_OR_DELIVERY_FAILED")
     return False

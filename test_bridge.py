@@ -253,7 +253,8 @@ def test_hardlink(f):
 
 @pytest.mark.parametrize("value", ["API Key: abcdef", "Bearer demo123", fake_key_header(),
                                    "oauth_token=123456", "ya29.abcdef12345", "sk-123456789abcdef",
-                                   "def func():", "DEBUG secret", "config: true", r"..\profile\x"])
+                                   "def func():", "Traceback (most recent call last):", "config: true",
+                                   r"..\profile\x"])
 def test_no_leak(f, value):
     f.answer = value
     f.cycle()
@@ -1475,9 +1476,13 @@ def test_tray_audit_dispatch_and_upload_are_separate(f):
         return "派发" in label
 
     assert f.app.audit(decide) == 1
-    assert f.state == "ready" and not f.out and len(seen) == 2
-    assert seen[0][1] == f.data.decode() and seen[1][1] == result_bytes(T, f.answer).decode()
-    assert f.app.audit(lambda *a: True) == 1
+    assert f.state == "waiting" and not f.out and len(seen) == 1
+    assert "wait" not in f.actions and f.actions == ["launch", "send"]
+    assert f.data.decode() in seen[0][1] and "禁止联网" in seen[0][1]
+    f.cycle(1)
+    assert f.state == "ready" and not f.out
+    assert f.app.audit(lambda label, body: seen.append((label, body)) or True) == 1
+    assert seen[1][1] == result_bytes(T, f.answer).decode()
     assert f.state == "archived" and f.actions.count("send") == 1
 
 
@@ -1545,6 +1550,329 @@ def test_executable_root_ignores_extraction_folder(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path / "_internal"), raising=False)
     monkeypatch.setattr(sys, "executable", str(tmp_path / "OrcaDriveBridge.exe"))
     assert local_settings.app_root() == tmp_path
-    with pytest.raises(Block):
+    with pytest.raises(Block) as exc:
         bridge.config(tmp_path)
+    assert "OrcaDriveBridge-cli.exe --init" in str(exc.value)
     assert not (tmp_path / "config.yaml").exists()
+
+
+def test_blank_handoff_falls_back_without_index_error(f):
+    f.data = ticket(extra="handoff_required: true\n")
+    for blank in ("   \n\t  ", "\ufeff  \n"):
+        f.new_file = blank
+        f.cycle()
+        assert f.state == "archived" and f.out == result_bytes(T, f.answer)
+        break
+    # Verify BOM-only handoff directly as well.
+    (f.project / "HANDOFF_TO_GEMINI.md").write_bytes(b"\xef\xbb\xbf   \n")
+    agent = adapters.Orca(f.cfg, f.project)
+    task = parse(f.data, f.cfg)
+    result, soft = agent.collect_result(task, SID, "different-sha")
+    assert result == result_bytes(T, f.answer) and not soft
+
+
+def test_waiting_task_still_scans_inbox_and_blocks_same_worktree_only(f, tmp_path):
+    t2 = "T-00000002"
+    t3 = "T-00000003"
+    other_repo = tmp_path / "other_demo"
+    other_repo.mkdir()
+    (other_repo / ".git").mkdir()
+    f.cfg["projects"]["other"] = {"path": str(other_repo), "worktrees": {},
+                                  "allow_network": False, "allow_temp_dir": False}
+    f.timeout = True
+    f.cycle(2)
+    assert f.state == "waiting"
+    job1 = f.app.get(T)
+    assert job1["waiting_since"] and job1["wait_count"] == 1
+
+    # Add two new inbox tickets while T1 is waiting: T2 on same worktree, T3 on another repo.
+    files = {
+        NAME: (f.data, "file01"),
+        t2 + ".txt": (f'---\nid: "{t2}"\ntarget: "demo"\nagent: "codex"\n---\n同仓库排队任务\nEND {t2}\n'.encode(), "file02"),
+        t3 + ".txt": (f'---\nid: "{t3}"\ntarget: "other"\nagent: "codex"\n---\n另一仓库任务\nEND {t3}\n'.encode(), "file03"),
+    }
+    orig_run = f.run
+
+    def multi_run(args, **kw):
+        exe, cmd = Path(args[0]).stem, args[1]
+        if exe == "git":
+            repo_dir = Path(args[2])
+            return subprocess.CompletedProcess(args, 0, f"{repo_dir}\n{repo_dir / '.git'}\n".encode(), b"")
+        if exe == "rclone" and args[args.index("--drive-root-folder-id") + 1] == "sampleInbox":
+            if cmd == "lsjson":
+                rows = [dict(Name=n, ID=fid, ModTime="1", Size=-1, MimeType="text/plain")
+                        for n, (_, fid) in files.items()]
+                return subprocess.CompletedProcess(args, 0, json.dumps(rows).encode(), b"")
+            if cmd == "cat":
+                key = args[2].split(":", 1)[1]
+                return subprocess.CompletedProcess(args, 0, files[key][0], b"")
+        if exe == "orca" and args[2] == "launch":
+            return subprocess.CompletedProcess(args, 0, json.dumps(
+                {"ok": True, "result": {"outcome": {"kind": "structured", "handle": SID}}}).encode(), b"")
+        if exe == "orca" and args[2] == "send":
+            return subprocess.CompletedProcess(args, 0, json.dumps(
+                {"ok": True, "result": {"status": "accepted",
+                 "receipt": {"kind": "chat", "orcaSessionId": BARE, "requestId": OTHER}}}).encode(), b"")
+        if exe == "orca" and args[2] == "wait":
+            return subprocess.CompletedProcess(args, 2, b"", b"")
+        return orig_run(args, **kw)
+
+    monkey_prev = subprocess.run
+    subprocess.run = multi_run
+    try:
+        # Poll 1 while T1 waits: T2 & T3 seen first time.
+        f.app.tick()
+        assert f.app.get(T)["wait_count"] == 2
+        assert f.app.get(t2) is None and f.app.get(t3) is None
+        # Poll 2 while T1 still waits: T2 registered as pending (NOT dispatched), T3 dispatched to waiting!
+        f.app.tick()
+        assert f.app.get(T)["state"] == "waiting" and f.app.get(T)["wait_count"] == 3
+        assert f.app.get(t2)["state"] == "pending"
+        assert f.app.get(t3)["state"] == "waiting"
+    finally:
+        subprocess.run = monkey_prev
+
+
+def test_long_task_cleanup_on_review_and_close(f, monkeypatch):
+    long_body = "长任务需求内容" * 120
+    f.data = ticket(long_body)
+    f.timeout = True
+    f.cycle(2)
+    prompt_file = f.project / ".orca-bridge-task.txt"
+    assert f.state == "waiting" and prompt_file.exists() and prompt_file.read_bytes() == long_body.encode()
+
+    # Transition to review via read failure -> matching prompt file is cleaned up!
+    f.timeout = False
+    f.shared = True
+    f.cycle(1)
+    assert f.state == "review" and not prompt_file.exists()
+
+    # Re-create with UNRELATED content -> close_job must NEVER delete mismatched prompt file.
+    prompt_file.write_bytes(b"unrelated user file")
+    assert bridge.close_job(f.root, f.db, T)
+    assert f.state == "closed" and prompt_file.read_bytes() == b"unrelated user file"
+
+    # Re-create with matching content on another review job -> close_job deletes it.
+    prompt_file.write_bytes(long_body.encode())
+    f.db.execute("UPDATE jobs SET state='review' WHERE id=?", (T,))
+    assert bridge.close_job(f.root, f.db, T)
+    assert f.state == "closed" and not prompt_file.exists()
+
+
+@pytest.mark.parametrize("stage", ["pending", "ready"])
+def test_audit_close_button_and_cli_close_review_for_pending_ready(f, stage, monkeypatch):
+    f.cfg.update(auto_dispatch=stage == "ready", auto_upload=False)
+    f.cycle()
+    assert f.state == stage
+    assert f.app.audit(lambda label, body: "close") == 1
+    assert f.state == "closed" and not f.out
+
+    # Test --close-review CLI supports pending and ready too.
+    f.db.execute("UPDATE jobs SET state=? WHERE id=?", (stage, T))
+    monkeypatch.setattr(bridge, "ROOT", f.root)
+    monkeypatch.setattr(bridge, "locked", lambda root: bridge.nullcontext())
+    monkeypatch.setattr(bridge, "confirm", lambda *a: True)
+    monkeypatch.setattr(bridge.sys, "argv", ["bridge.py", "--close-review", T])
+    assert bridge.main() == 0
+    assert f.app.get(T)["state"] == "closed"
+
+
+def test_result_limit_configurable_and_truncates_with_marker(f):
+    # Default 64 KiB accepts 20 KiB cleanly without truncation.
+    mid_text = "摘要内容测试。" * 1000
+    assert len(mid_text.encode()) > 8192
+    out_mid = result_bytes(T, mid_text, f.cfg)
+    assert "[已截断]".encode() not in out_mid and mid_text.encode() in out_mid
+
+    # Exceeding custom max_result_bytes truncates and uploads cleanly instead of REVIEW.
+    f.cfg["max_result_bytes"] = 2048
+    f.answer = "这是一段较长的中文验收摘要内容，" * 200
+    f.restart()
+    f.cycle()
+    assert f.state == "archived" and f.out is not None
+    decoded = f.out.decode()
+    assert "[已截断]" in decoded
+    inner = decoded.partition("\n\n")[2].rpartition("\n\n")[0]
+    assert len(inner.encode()) <= 2048
+
+
+@pytest.mark.parametrize("text", [
+    "检查 main 入口与 master 分支说明文档",
+    "优化 merge 逻辑和 push 通知文案",
+    "请修复 main.py 的按钮布局",
+])
+def test_relaxed_inbound_words_keep_command_boundary(f, text):
+    assert parse(ticket(text), f.cfg)["body"] == text
+    for blocked in ("git push origin main", "git merge master", "rm -rf build"):
+        with pytest.raises(Block):
+            parse(ticket(blocked), f.cfg)
+
+
+@pytest.mark.parametrize("text", [
+    "已修复 error 提示，补充 info 和 debug 说明。",
+    "公开接口 public 说明已更新，支持 return 摘要；验证通过。",
+    "第一部分\n---\n第二部分",
+    "1: 修复队列扫描\n2: 补充离线测试\n10: 核对文档",
+])
+def test_relaxed_outbound_source_rules(f, text):
+    assert text.encode() in result_bytes(T, text, f.cfg)
+
+
+@pytest.mark.parametrize("header", [f"**{T}**", f"`{T}`", f"**`{T}`**", f"## **{T}**"])
+def test_markdown_wrapped_task_id_accepted(f, header):
+    def wrap(action, obj):
+        if action == "read":
+            obj["entries"][-1]["text"] = header + "\n" + f.answer
+
+    f.change = wrap
+    f.cycle()
+    assert f.state == "archived" and f.out == result_bytes(T, f.answer)
+
+
+def test_manual_upload_soft_source_override_and_hard_blocks(f):
+    f.cfg.update(auto_dispatch=True, auto_upload=False)
+    f.answer = "已调整函数：\n```python\nprint(1)\n```"
+    f.cycle()
+    # Soft-warned in manual upload mode: enters ready (not review) with soft_warn=1 and held=1.
+    assert f.state == "ready" and f.app.get(T)["soft_warn"] == 1 and f.app.get(T)["held"] == 1
+
+    # Flipping auto_upload=True must NEVER auto-upload a soft-warned job without owner approval.
+    f.cfg["auto_upload"] = True
+    f.restart()
+    f.cycle()
+    assert f.state == "ready" and f.out is None
+
+    # Owner audit sees prominent warning banner and can approve upload.
+    previews = []
+    assert f.app.audit(lambda label, body: previews.append(body) or "approve") == 1
+    assert previews and "疑似代码/格式" in previews[0] and "print(1)" in previews[0]
+    assert f.state == "archived" and f.out is not None
+    assert "安全提示" not in f.out.decode()
+
+    # Hard blocks (credentials/emails/paths) are NEVER soft-overridden even in manual upload mode.
+    for hard in ("Bearer demo-token-123", SAMPLE_EMAIL, r"C:\Users\demo\secret.txt", "my api_key leaked"):
+        with pytest.raises(Block):
+            result_bytes(T, hard, f.cfg, allow_source=True)
+
+
+def test_project_network_and_temp_dir_boundaries(f):
+    # Invalid non-bool fails validation.
+    bad_cfg = yaml.safe_load((bridge.ROOT / "config.example.yaml").read_text(encoding="utf8"))
+    bad_cfg.update(inbox_id="sampleInbox", outbox_id="sampleOutbox")
+    bad_cfg["projects"]["demo"]["allow_network"] = "yes"
+    with pytest.raises(Block):
+        bridge.validate_config(bad_cfg, f.root)
+
+    # Check all 4 combinations for prompt instructions and dispatch preview.
+    cases = [
+        (False, False, "禁止接触任何层级的受保护目录、凭据、桥接目录或工作区外文件", "联网外发", "默认受限"),
+        (True, False, "禁止接触任何层级的受保护目录、凭据、桥接目录或工作区外文件", "允许按任务需要进行必要的联网", "允许联网"),
+        (False, True, "允许按任务需要使用系统临时目录", "联网外发", "允许临时目录"),
+        (True, True, "允许按任务需要使用系统临时目录", "允许按任务需要进行必要的联网", "允许联网 / 允许临时目录"),
+    ]
+    task = parse(ticket("检查测试接口"), f.cfg)
+    for allow_net, allow_tmp, scope_expect, net_expect, banner_expect in cases:
+        f.cfg["projects"]["demo"]["allow_network"] = allow_net
+        f.cfg["projects"]["demo"]["allow_temp_dir"] = allow_tmp
+        prompt = adapters.build_instructions(T, task, f.cfg)
+        assert scope_expect in prompt and net_expect in prompt
+        if allow_net:
+            assert "严禁外发任何本地源码、配置或敏感凭据" in prompt
+        preview = bridge.dispatch_preview("测试任务", f.cfg["projects"]["demo"])
+        assert banner_expect in preview
+
+
+def test_setup_replaces_empty_template_but_preserves_user_config(f, monkeypatch):
+    import setup_tools as setup
+    example = (bridge.ROOT / "config.example.yaml").read_bytes()
+    (f.root / "config.example.yaml").write_bytes(example)
+    # Simulate running bridge before --init -> creates empty template config.yaml.
+    with pytest.raises(Block):
+        bridge.config(f.root)
+    assert setup.is_empty_template(f.root, f.root / "config.yaml")
+
+    # Running --init replaces the empty template cleanly.
+    (f.root / "git.exe").touch()
+    monkeypatch.setattr(setup, "detect", lambda name: f.root / (name + ".exe"))
+    answers = iter(["", "", "", "1", "1", "1", "", str(f.project), "", "", "2",
+                    "sampleInbox", "sampleOutbox"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+    monkeypatch.setattr(setup, "check_network", lambda proxy: None)
+    monkeypatch.setattr(setup, "proxy_address", lambda: "")
+
+    def orca(args, **kw):
+        if args[1] == "listremotes":
+            return b"gdrive: drive\n"
+        if args[2] == "installed":
+            data = {"agents": [{"id": "codex"}]}
+        else:
+            data = {"agent": "codex", "models": [
+                {"id": "gpt-6.3-astra", "efforts": ["medium"], "defaultEffort": "medium"}]}
+        return json.dumps(dict(ok=True, result=data)).encode()
+
+    monkeypatch.setattr(setup, "run", orca)
+    setup.initialize(f.root)
+    cfg = bridge.config(f.root)
+    assert cfg["inbox_id"] == "sampleInbox" and cfg["outbox_id"] == "sampleOutbox"
+    # Once configured, it is NO LONGER considered an empty template!
+    assert not setup.is_empty_template(f.root, f.root / "config.yaml")
+
+
+def test_executable_allows_scoop_junction_while_bridge_dirs_reject_links(tmp_path):
+    from local_settings import executable
+    real_dir = tmp_path / "scoop" / "apps" / "rclone" / "1.68.0"
+    real_dir.mkdir(parents=True)
+    real_exe = real_dir / "rclone.exe"
+    real_exe.touch()
+    current = tmp_path / "scoop" / "apps" / "rclone" / "current"
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(current), str(real_dir)],
+                   check=True, capture_output=True)
+    try:
+        # External executable resolves through Scoop junction and passes!
+        assert executable(str(current / "rclone.exe")) == real_exe
+        # Bridge's own directories STILL reject junctions!
+        with pytest.raises(Block):
+            safe_path(current, directory=True)
+        with pytest.raises(Block):
+            safe_path(current / "rclone.exe")
+    finally:
+        if current.exists():
+            os.rmdir(current)
+
+
+def test_frozen_command_hints_and_init_readme_warnings(f, monkeypatch, capsys):
+    import local_settings
+    import setup_tools as setup
+    import gmail_api as api
+    import sys
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    assert local_settings.cli_cmd() == "OrcaDriveBridge-cli.exe"
+    assert local_settings.tray_cmd() == "OrcaDriveBridge.exe"
+
+    # Existing user config prints frozen exe command instead of .bat.
+    (f.root / "config.yaml").write_text("inbox_id: custom123456\n", encoding="utf8")
+    setup.initialize(f.root)
+    out = capsys.readouterr().out
+    assert "OrcaDriveBridge-cli.exe --doctor" in out and ".bat" not in out
+
+    # Authorize prints dedicated account, 7-day Testing token and rclone.conf client_id notice.
+    monkeypatch.setattr(setup, "remote_command", lambda *a, **kw: b"")
+    setup.authorize(f.cfg)
+    auth_out = capsys.readouterr().out
+    assert "小号" in auth_out and "7 天" in auth_out and "client_id" in auth_out
+
+    # README covers all required points.
+    readme = (bridge.ROOT / "README.md").read_text(encoding="utf8")
+    assert "OrcaDriveBridge-cli.exe" in readme
+    assert "小号" in readme and "7 天" in readme and "client_id" in readme
+    assert "allow_network" in readme and "allow_temp_dir" in readme
+    assert "立即更新并上传额度快照" in readme
+
+    # Frozen gmail authorize prints frozen CLI command.
+    api_mod, data, client = gmail_fixture(f)
+    monkeypatch.setattr(api_mod, "_consent", lambda *a: ("code", "http://127.0.0.1:1/"))
+    monkeypatch.setattr(api_mod, "_post", lambda *a: {"scope": api_mod.SCOPE, "refresh_token": "rt"})
+    assert api_mod.authorize(f.root, f.cfg)
+    gmail_out = capsys.readouterr().out
+    assert "OrcaDriveBridge-cli.exe --test-notify" in gmail_out and ".bat" not in gmail_out

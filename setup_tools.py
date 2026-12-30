@@ -4,6 +4,7 @@ import os
 import re
 import string
 import shutil
+import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener, getproxies
@@ -11,7 +12,7 @@ from urllib.request import ProxyHandler, build_opener, getproxies
 import yaml
 
 from adapters import Drive, run, workspace
-from local_settings import executable
+from local_settings import cli_cmd, executable, tray_cmd
 from policy import ALIAS, Block, require, safe_path, small
 
 
@@ -42,7 +43,7 @@ def detect(name):
     for path in candidates:
         if path.is_file():
             try:
-                return safe_path(path)
+                return executable(str(path))
             except Block:
                 continue
     return None
@@ -174,7 +175,10 @@ def authorize(cfg):
     if matches:
         require(matches == [[remote + ":", "drive"]], "remote 已占用，请改用其他名称")
         return
-    print("将在浏览器授权 Google Drive，请选择自己的账号。")
+    print("将在浏览器授权 Google Drive，建议优先使用独立的 Google 专用小号作为中转网盘。")
+    print("提示：默认向导不会在 rclone.conf 写入自定义 client_id；若后续启用 Gmail API，"
+          "需自行准备 Google Cloud 桌面应用（Desktop app）OAuth 客户端 JSON 放到 data/gmail_client.json。"
+          "Google 外部测试（Testing）模式的刷新令牌 7 天必过期，过期后需重新授权。")
     remote_command(cfg, "config", "create", remote, "drive", "scope=drive",
                    "config_is_local=true", "config_team_drive=false", "--no-output", timeout=300)
 
@@ -200,12 +204,48 @@ def create_folders(cfg):
     return tuple(ensure(base, name)[1] for name in ("inbox", "outbox"))
 
 
+def is_empty_template(root, path):
+    try:
+        raw = small(path)
+    except (Block, OSError):
+        return False
+    example = safe_path(root / "config.example.yaml", missing=True)
+    if example.exists():
+        try:
+            if raw == small(example):
+                return True
+        except (Block, OSError):
+            pass
+    try:
+        data = yaml.safe_load(raw.decode("utf-8-sig"))
+    except (UnicodeError, yaml.YAMLError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if data.get("inbox_id") or data.get("outbox_id"):
+        return False
+    projects = data.get("projects")
+    if not projects:
+        return True
+    if isinstance(projects, dict) and list(projects.keys()) == ["demo"]:
+        demo = projects["demo"]
+        return (isinstance(demo, dict)
+                and demo.get("path") == r"%USERPROFILE%\Projects\demo"
+                and not demo.get("worktrees"))
+    return False
+
+
 def initialize(root):
     path = safe_path(root / "config.yaml", missing=True)
-    if path.exists():
-        print("已有 config.yaml，保留全部设置。需要检查时运行 start_bridge.bat --doctor。")
+    replacing_template = path.exists() and is_empty_template(root, path)
+    if path.exists() and not replacing_template:
+        print(f"已有 config.yaml，保留全部设置。需要检查时运行 {cli_cmd()} --doctor。")
         return
-    print("首次设置 · 已有文件不会覆盖。Ctrl+C 可取消。")
+    if replacing_template:
+        print("检测到自动生成的空白模板 config.yaml，将继续首次配置向导。")
+    print("首次设置 · 已有用户配置不会覆盖。Ctrl+C 可取消。")
+    print("建议：优先使用独立的 Google 专用小号做中转网盘；Google 外部测试（Testing）模式刷新令牌 7 天必过期，"
+          "且默认 --init 不会在 rclone.conf 写入自定义 client_id（启用 Gmail API 需自行准备 Desktop app JSON）。")
     cfg = yaml.safe_load(small(root / "config.example.yaml"))
     for tool in ("git", "rclone", "orca"):
         candidate = detect(tool)
@@ -216,7 +256,8 @@ def initialize(root):
     target = input("项目英文代号（默认 demo）> ").strip() or "demo"
     require(re.fullmatch(ALIAS, target), "项目代号请以英文字母开头")
     project = input("已在 Orca 登记的 Git 根目录 > ").strip().strip('"')
-    cfg["projects"] = {target: {"path": project, "worktrees": {}}}
+    cfg["projects"] = {target: {"path": project, "worktrees": {},
+                                "allow_network": False, "allow_temp_dir": False}}
     workspace(cfg, {"target": target}, root)
     setup_proxy(root)
     cfg["remote"] = input("Drive remote 名称（回车使用 gdrive）> ").strip() or "gdrive"
@@ -231,9 +272,17 @@ def initialize(root):
     drive = Drive(cfg)
     drive.listing("in")
     drive.listing("out")
-    with path.open("x", encoding="utf-8") as stream:
-        yaml.safe_dump(cfg, stream, allow_unicode=True, sort_keys=False)
-    print("配置完成，默认人工审核。双击 start_bridge_tray.bat 启动。")
+    if replacing_template:
+        require(is_empty_template(root, path), "config.yaml 已被修改，停止覆盖")
+        with tempfile.TemporaryDirectory(dir=root) as folder:
+            tmp = Path(folder) / "config.yaml"
+            with tmp.open("x", encoding="utf-8") as stream:
+                yaml.safe_dump(cfg, stream, allow_unicode=True, sort_keys=False)
+            tmp.replace(path)
+    else:
+        with path.open("x", encoding="utf-8") as stream:
+            yaml.safe_dump(cfg, stream, allow_unicode=True, sort_keys=False)
+    print(f"配置完成，默认人工审核。双击 {tray_cmd()} 启动（体检命令：{cli_cmd()} --doctor）。")
 
 
 def check_orca(cfg):

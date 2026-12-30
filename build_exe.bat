@@ -12,4 +12,5 @@ if exist "dist\OrcaDriveBridge" (
 "%BRIDGE_BUILD_PYTHON%" -c "import struct,sys;sys.exit(struct.calcsize('P') != 8)" || exit /b 1
 "%BRIDGE_BUILD_PYTHON%" -m PyInstaller --clean --log-level WARN build_exe.spec || exit /b 1
 if not exist "dist\OrcaDriveBridge\OrcaDriveBridge.exe" exit /b 1
+if not exist "dist\OrcaDriveBridge\OrcaDriveBridge-cli.exe" exit /b 1
 echo Built dist\OrcaDriveBridge

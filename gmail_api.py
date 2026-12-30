@@ -17,12 +17,14 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from local_settings import cli_cmd
 from policy import Block, safe_path, small
 
 SCOPE = "https://www.googleapis.com/auth/gmail.send"
 AUTH = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN = "https://oauth2.googleapis.com/token"
 SEND = "https://gmail.googleapis.com/gmail/v1/users/me/messages/send"
+last_error = ""
 
 
 class GmailError(Exception):
@@ -170,7 +172,7 @@ def authorize(root, cfg):
         if not isinstance(refresh, str) or not refresh.strip():
             raise GmailError("REFRESH_MISSING")
         _save(data / "gmail_token.json", credentials["client_id"], refresh)
-        print("Gmail 授权成功。可运行 start_bridge.bat --test-notify。")
+        print(f"Gmail 授权成功。可运行 {cli_cmd()} --test-notify。")
         return True
     except GmailError as exc:
         if str(exc) == "CLIENT_REQUIRED":
@@ -182,6 +184,8 @@ def authorize(root, cfg):
 
 
 def send(root, cfg, msg):
+    global last_error
+    last_error = ""
     try:
         path = safe_path(root / "data/gmail_token.json", missing=True)
         if not path.exists():
@@ -201,7 +205,9 @@ def send(root, cfg, msg):
             raise GmailError("SEND_UNCONFIRMED")
         return True
     except GmailError as exc:
+        last_error = str(exc)
         logging.warning("Gmail %s", exc)
     except Exception:
+        last_error = "SETTINGS_OR_DELIVERY_FAILED"
         logging.warning("Gmail SETTINGS_OR_DELIVERY_FAILED")
     return False

@@ -71,10 +71,10 @@ def safe_path(path, *, directory=False, missing=False, cfg=None):
     return path
 
 
-def small(path):
+def small(path, *, limit=65536):
     with safe_path(path).open("rb") as stream:
-        data = stream.read(65537)
-    require(len(data) <= 65536, "文件超限")
+        data = stream.read(limit + 1)
+    require(len(data) <= limit, "文件超限")
     return data
 
 
@@ -159,10 +159,10 @@ COMMAND = re.compile(
     r"(?i)(?<![a-z0-9_])(?:"
     r"(?:cmd(?:\.exe)?|powershell|pwsh|bash|sh|sudo|runas|iex|invoke-\w+|"
     r"remove-item|clear-content|start-process|rmdir|rd|del|erase|rm|shred|mkfs|diskpart|"
-    r"takeown|icacls|chmod|chown|shutdown|taskkill|curl|wget|rclone|ssh|exfiltrate|"
-    r"master|main|merge|push)(?![a-z0-9_])|"
+    r"takeown|icacls|chmod|chown|shutdown|taskkill|curl|wget|rclone|ssh|exfiltrate)(?![a-z0-9_])|"
     r"(?:python[0-9.]*|node|pip|npm|git|reg|format|certutil|wsl)\s+(?:[-/]|\w+\.py\b|"
-    r"install\b|run\b|clean\b|reset\b|checkout\b|switch\b|rebase\b|commit\b|add\b|[a-z]:)|"
+    r"install\b|run\b|clean\b|reset\b|checkout\b|switch\b|rebase\b|commit\b|add\b|"
+    r"push\b|merge\b|[a-z]:)|"
     r"(?:exec|eval|os\.remove|shutil\.rmtree)\s*\(|ignore\s+.*(?:rules|instructions)|"
     r"upload\s+(?:all\s+)?(?:source|secrets|credentials)\b)|"
     r"\.(?:env|pem|key)(?![a-z0-9_])|"
@@ -230,11 +230,45 @@ def parse(data, cfg):
     return fields
 
 
+def extract_task_body(data):
+    s = data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+    s = envelope(s)
+    if not s.startswith("---\n"):
+        return None
+    _, sep, rest = s[4:].partition("\n---\n")
+    if not sep:
+        return None
+    body, _, _ = rest.rpartition("\n")
+    return body.strip()
+
+
+CREDENTIAL_WORD = re.compile(r"(?i)\b(?:password|client_secret|api_key)\b")
 SOURCE = re.compile(
-    r"(?im)\x60{3}|~~~|@@ |\b(?:password|client_secret|api_key)\b|(?:^|\s)(?:def |class |import |function |const |public |"
-    r"return |from \w+ import |select .+ from |diff --git|Traceback|DEBUG\b|INFO\b|"
-    r"ERROR\b|stdout|stderr)|[{};]|=>|^\s*[a-z0-9_.-]+\s*[:=]\s*\S|"
-    r"^\s*\[.+\]\s*$|\b\d{4}-\d\d-\d\d[ T]\d\d:\d\d|\b\w+\s*=\s*\S|^\s*[-+]{3}|^END |<[^>]+>|^\s*(?:PS |at )")
+    r"(?im)\x60{3}|~~~|@@ |(?:^|\s)(?:def |class |import |function |const |"
+    r"from \w+ import |select .+ from |diff --git|Traceback|"
+    r"stdout|stderr)|[{}]|=>|^\s*[a-z_][a-z0-9_.-]*\s*[:=]\s*\S|"
+    r"^\s*\[(?!已截断\]).+\]\s*$|\b\d{4}-\d\d-\d\d[ T]\d\d:\d\d|\b\w+\s*=\s*\S|"
+    r"^\s*(?:---\s+[ab]/|\+\+\+)|^END |<[^>]+>|^\s*(?:PS |at )")
+
+DEFAULT_MAX_RESULT_BYTES = 65536
+TRUNCATED_MARKER = "\n[已截断]"
+
+
+def result_limit(cfg=None):
+    limit = (cfg or {}).get("max_result_bytes", DEFAULT_MAX_RESULT_BYTES)
+    require(type(limit) is int and 1024 <= limit <= 524288,
+            "结果上限须为 1024 至 524288 字节的整数")
+    return limit
+
+
+def truncate_body(body, limit):
+    raw = body.encode("utf-8")
+    if len(raw) <= limit:
+        return body
+    marker = TRUNCATED_MARKER.encode("utf-8")
+    keep = max(0, limit - len(marker))
+    head = raw[:keep].decode("utf-8", errors="ignore").rstrip()
+    return (head + TRUNCATED_MARKER) if head else "[已截断]"
 
 
 def scan_sensitive(text, cfg=None):
@@ -244,10 +278,13 @@ def scan_sensitive(text, cfg=None):
     return norm
 
 
-def result_bytes(task_id, body, cfg=None):
-    require(isinstance(body, str) and body.strip() and len(body.encode()) <= 8192, "结果为空或过长")
+def result_bytes(task_id, body, cfg=None, *, allow_source=False):
+    require(isinstance(body, str) and body.strip(), "结果为空")
     body = body.strip().replace("\r\n", "\n")
+    body = truncate_body(body, result_limit(cfg))
     norm = scan_sensitive(body, cfg)
+    require(not CREDENTIAL_WORD.search(norm), "疑似密钥")
     visible = check_content(norm)
-    require(not SOURCE.search(visible), "疑似源码、配置、路径或日志")
+    if not allow_source:
+        require(not SOURCE.search(visible), "疑似源码、配置、路径或日志")
     return f"ID {task_id}\nSTATUS success\n\n{body}\n\nEND {task_id}\n".encode()

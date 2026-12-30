@@ -13,11 +13,12 @@ from contextlib import closing, nullcontext
 from pathlib import Path
 
 import bridge
-from local_settings import inherit_proxy
+from local_settings import cli_cmd, inherit_proxy
 from policy import Block, safe_path, small
 
 NAME = "Orca Drive Bridge"
-COLORS = {"running": "#09835D", "paused": "#BD7500", "error": "#C93842"}
+COLORS = {"running": "#09835D", "pending": "#2563EB", "paused": "#BD7500", "error": "#C93842"}
+AUTH_MAIL_CODES = {"TOKEN_HTTP_400", "TOKEN_HTTP_401", "AUTH_REQUIRED", "REFRESH_FAILED", "AUTH_FAILED"}
 
 
 def draw_icon(state):
@@ -50,6 +51,10 @@ def _fallback_icon(state):
     if state == "paused":
         for x in (60, 108):
             draw.rounded_rectangle((x, 53, x + 24, 139), 5, fill="white")
+    elif state == "pending":
+        draw.ellipse((46, 46, 146, 146), outline="white", width=14)
+        draw.line((96, 66, 96, 102), fill="white", width=12)
+        draw.line((96, 102, 124, 114), fill="white", width=12)
     elif state == "error":
         draw.rounded_rectangle((84, 40, 108, 110), 9, fill="white")
         draw.ellipse((83, 123, 109, 149), fill="white")
@@ -87,7 +92,7 @@ def menu(ui, tray):
     def item(label, action):
         return ui.MenuItem(label, guarded(action))
     return ui.Menu(
-        item("立即刷新额度", tray.refresh),
+        item("立即更新并上传额度快照", tray.refresh),
         item(lambda _: "恢复轮询" if tray.paused else "暂停轮询", tray.toggle),
         ui.Menu.SEPARATOR,
         item("审核待确认任务", lambda: tray.request("audit")),
@@ -110,15 +115,56 @@ def review_summary(reason):
                 "INVALID_DATA": "返回数据无效", "INTERNAL_ERROR": "内部处理异常"}[reason]
     for keyword, summary in (("会话", "会话校验失败"), ("请求", "请求校验失败"),
                              ("发送意图", "无法确认是否已发送，请勿重复派发"),
-                             ("回读", "云盘回读未确认"), ("冲突", "文件或任务冲突"),
+                             ("回读", "云盘回读未确认"), ("同名冲突", "云盘存在同名冲突文件"),
+                             ("来源冲突", "任务号或来源冲突，请新建任务"),
+                             ("冲突", "文件或任务冲突"),
                              ("上传", "上传状态需核实"), ("路由", "云盘路由已变化"),
-                             ("任务变化", "任务在派发前发生变化"), ("路径", "路径未通过校验"),
+                             ("任务变化", "任务在派发前发生变化"), ("路径", "路径或网址未通过校验"),
+                             ("网址", "网址格式无效或为内网地址"),
                              ("保护", "涉及受保护目录"), ("密钥", "疑似敏感信息"),
                              ("邮箱", "疑似邮箱"), ("源码", "摘要可能包含代码或日志"),
-                             ("回复", "回复归属或格式异常")):
+                             ("回复", "回复归属或格式异常"), ("受限指令", "包含受限指令或命令"),
+                             ("END", "缺少唯一 END 结束行"), ("任务头", "任务头缺失或格式异常"),
+                             ("字段", "任务字段无效或重复"), ("未授权", "项目、代理或工作树未授权"),
+                             ("超限", "文件或内容超过大小上限"), ("控制字符", "包含非法控制字符"),
+                             ("文件名", "文件名与任务号不符"), ("交接开关", "交接开关须为布尔值")):
         if keyword in (reason or ""):
             return summary
     return "需核实任务状态，详情请查本地脱敏日志。"
+
+
+def format_wait(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds}秒"
+    minutes, _ = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes}分钟"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}小时{minutes}分" if minutes else f"{hours}小时"
+
+
+def maybe_launch_wizard(root):
+    cfg_path = safe_path(root / "config.yaml", missing=True)
+    if cfg_path.exists():
+        return False
+    choice = ctypes.windll.user32.MessageBoxW(
+        None,
+        "尚未检测到配置文件 config.yaml。\n是否立即打开配置向导完成首次设置？",
+        NAME,
+        0x24,
+    )
+    if choice == 6:
+        if getattr(sys, "frozen", False):
+            cli = root / "OrcaDriveBridge-cli.exe"
+            cmd = [str(cli), "--init"] if cli.is_file() else [sys.executable, "--init"]
+        else:
+            exe = Path(sys.executable)
+            py = exe.with_name("python.exe") if exe.name.lower() == "pythonw.exe" else exe
+            cmd = [str(py if py.is_file() else exe), "-X", "utf8", str(root / "bridge.py"), "--init"]
+        subprocess.Popen(cmd, cwd=str(root), shell=False,
+                         creationflags=subprocess.CREATE_NEW_CONSOLE)
+    return True
 
 
 class Tray:
@@ -135,7 +181,12 @@ class Tray:
         self.paused = False
         self.failed = False
         self.poll_issue = ""
+        self.pending_audit = False
+        self.waiting_text = ""
         self.quota_issue = False
+        self.mail_issue = ""
+        self.mail_fail_count = 0
+        self.mail_alerted = False
         self.refreshing = False
         self.reporter = None
         self.worker = threading.Thread(target=self._run, name="bridge-poll")
@@ -148,12 +199,24 @@ class Tray:
         parts = ["已暂停轮询" if self.paused else "运行中"]
         if self.poll_issue:
             parts.append(self.poll_issue)
+        if self.mail_issue:
+            parts.append(self.mail_issue)
         if self.quota_issue:
             parts.append("额度刷新失败")
+        if self.pending_audit:
+            parts.append("待审核")
+        if self.waiting_text:
+            parts.append(self.waiting_text)
         if self.refreshing:
             parts.append("正在刷新额度")
-        color = "error" if self.poll_issue or self.quota_issue else (
-            "paused" if self.paused else "running")
+        if self.poll_issue or self.quota_issue or self.mail_issue:
+            color = "error"
+        elif self.pending_audit:
+            color = "pending"
+        elif self.paused:
+            color = "paused"
+        else:
+            color = "running"
         return color, " · ".join(parts)
 
     def _paint(self):
@@ -162,7 +225,7 @@ class Tray:
             try:
                 if self.icon.icon is not self.images[color]:
                     self.icon.icon = self.images[color]
-                self.icon.title = NAME + " · " + text
+                self.icon.title = (NAME + " · " + text)[:120]
             except Exception:
                 logging.warning("托盘状态显示失败")
 
@@ -189,6 +252,30 @@ class Tray:
             self.refreshing = False
             self.quota_issue = not ok
             self._paint()
+
+    def mail_result(self, ok, code=""):
+        alert_msg = ""
+        with self.guard:
+            if ok:
+                self.mail_fail_count = 0
+                self.mail_issue = ""
+                self.mail_alerted = False
+            else:
+                self.mail_fail_count += 1
+                if code in AUTH_MAIL_CODES:
+                    self.mail_issue = "Gmail授权失效，请重新授权"
+                    if not self.mail_alerted:
+                        self.mail_alerted = True
+                        alert_msg = (f"邮件授权已失效（{code}，外部测试模式刷新令牌 7 天必过期），"
+                                     f"请运行 {cli_cmd()} --auth-gmail 重新授权。")
+                elif self.mail_fail_count >= 2:
+                    self.mail_issue = f"邮件连续失败({self.mail_fail_count}次)"
+                    if not self.mail_alerted:
+                        self.mail_alerted = True
+                        alert_msg = "邮件通知连续发送失败，请检查代理、配置或重新授权 Gmail。"
+            self._paint()
+        if alert_msg:
+            self.alert(alert_msg)
 
     def open(self, relative):
         try:
@@ -240,38 +327,49 @@ class Tray:
         except Exception:
             logging.warning("托盘通知失败，继续轮询")
 
-    def dialog(self, title, body, approve=None):
+    def dialog(self, title, body, approve=None, close_label=None):
         # The private preview travels only through an anonymous pipe. Tcl runs on
         # the child main thread; a native abort cannot tear down our SQLite worker.
         args = ([sys.executable, "--internal-dialog"] if getattr(sys, "frozen", False)
                 else [sys.executable, "-I", "-B", str(self.root / "ui_dialog.py")])
+        payload = [title, body, approve] if close_label is None else [title, body, approve, close_label]
         try:
             with self.guard:
                 if self.stopping:
-                    return False
+                    return "defer" if close_label is not None else False
                 child = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                          stderr=subprocess.DEVNULL, shell=False,
                                          creationflags=subprocess.CREATE_NO_WINDOW)
                 self.dialog_process = child
             with child:
-                output, _ = child.communicate(json.dumps([title, body, approve]).encode("ascii"))
+                output, _ = child.communicate(json.dumps(payload).encode("ascii"))
             if child.returncode and not self.stopping:
                 logging.error("审核窗口异常退出 退出码=%d，操作暂缓", child.returncode)
                 self.alert("审核窗口异常，已暂缓。请重试或使用命令行。")
+            if close_label is not None:
+                if not self.stopping and child.returncode == 0:
+                    if approve and output == b"APPROVED":
+                        return "approve"
+                    if output == b"CLOSED":
+                        return "close"
+                return "defer"
             return bool(approve and not self.stopping and child.returncode == 0
                         and output == b"APPROVED")
         except Exception:
             logging.error("审核窗口启动或通信失败，操作暂缓")
             self.alert("请检查 tkinter，或使用命令行审核。")
-            return False
+            return "defer" if close_label is not None else False
         finally:
             with self.guard:
                 self.dialog_process = None
 
     def reviews(self, db):
         jobs = db.execute("SELECT id,reason FROM jobs WHERE state='review' ORDER BY rowid").fetchall()
-        if not jobs:
-            self.dialog("查看异常任务", "没有待核实任务。")
+        rejected = db.execute(
+            "SELECT name,task_id,reason,at FROM rejected ORDER BY id DESC LIMIT 10").fetchall()
+        if not jobs and not rejected:
+            self.dialog("查看异常任务", "没有待核实任务，也没有最近被拒收记录。")
+            return
         for tid, reason in jobs:
             if self.stopping:
                 return
@@ -280,8 +378,19 @@ class Tray:
             text = (review_summary(reason) + "\n\n请先核实 Orca 会话和云盘结果。"
                     "关闭只更新本地记录，不会取消执行、重发或补传。")
             if self.dialog(tid + " · 需核实", text, "关闭该任务"):
-                db.execute("UPDATE jobs SET state='closed' WHERE id=? AND state='review'", (tid,))
+                bridge.close_job(self.root, db, tid, states=("review",))
                 logging.info("%s 已人工关闭", tid)
+        if rejected and not self.stopping:
+            lines = []
+            for row in rejected:
+                name = row["name"] or ""
+                if not re.fullmatch(f"{bridge.ID}" + r"\.txt(?:\.txt)?", name):
+                    continue
+                when = time.strftime("%m-%d %H:%M", time.localtime(row["at"])) if row["at"] else "-"
+                lines.append(f"- [{when}] {name}：{review_summary(row['reason'])}")
+            if lines:
+                self.dialog("最近被拒收的任务文件",
+                            "以下收件文件未通过校验被拒收（显示最近记录）：\n\n" + "\n".join(lines))
 
     def action(self, action, app, db):
         if action == "doctor":
@@ -296,27 +405,47 @@ class Tray:
         elif action == "reload":
             safe_path(self.root / "config.yaml")
             candidate = bridge.Bridge(self.root, db, bridge.config(self.root))
+            with self.guard:
+                self.mail_fail_count = 0
+                self.mail_issue = ""
+                self.mail_alerted = False
             logging.info("配置已重新加载")
             return candidate
         elif action == "audit":
             if not app:
                 self.dialog("审核待确认任务", "请先修复配置并重新加载。")
-            elif not app.audit(lambda title, body: self.dialog(title, body, "批准")):
+            elif not app.audit(lambda title, body: self.dialog(title, body, "批准", "作废关闭")):
                 self.dialog("审核待确认任务", "没有待确认任务。")
         return None
 
     def task_status(self, app):
         states = {r[0] for r in app.db.execute(
             "SELECT DISTINCT state FROM jobs WHERE state IN ('review','pending','ready')")}
-        if "review" in states:
-            self._issue("需人工核实")
-        elif ("pending" in states and not app.cfg["auto_dispatch"]
-              or "ready" in states and not app.cfg["auto_upload"]
-              or app.db.execute("SELECT 1 FROM jobs WHERE held=1 AND "
-                                "state IN ('pending','ready') LIMIT 1").fetchone()):
-            self._issue("待审核")
+        has_pending = bool(
+            ("pending" in states and not app.cfg["auto_dispatch"])
+            or ("ready" in states and not app.cfg["auto_upload"])
+            or app.db.execute("SELECT 1 FROM jobs WHERE (held=1 OR soft_warn=1) AND "
+                              "state IN ('pending','ready') LIMIT 1").fetchone()
+        )
+        waiting = app.db.execute(
+            "SELECT id, waiting_since, wait_count FROM jobs WHERE state='waiting' ORDER BY rowid"
+        ).fetchall()
+        if waiting:
+            first = waiting[0]
+            since = first["waiting_since"] or time.time()
+            elapsed = format_wait(time.time() - since)
+            waits = first["wait_count"] or 0
+            if len(waiting) == 1:
+                suffix = f",已等{waits}轮" if waits else ""
+                waiting_text = f"等待 {first['id']} ({elapsed}{suffix})"
+            else:
+                waiting_text = f"等待 {len(waiting)}单 ({elapsed})"
         else:
-            self._issue("")
+            waiting_text = ""
+        with self.guard:
+            self.pending_audit = has_pending
+            self.waiting_text = waiting_text
+        self._issue("需人工核实" if "review" in states else "")
 
     def _poll(self, app, db):
         interval = delay = app.cfg["poll_seconds"] if app else 60
@@ -326,6 +455,7 @@ class Tray:
             self.failed = app is None
             self.reporter = app.reporter if app else None
             if app:
+                app.on_mail_result = self.mail_result
                 self.reporter.manual = True
                 self.reporter.on_result = self.quota_result
                 if self.refreshing:
@@ -425,6 +555,8 @@ def main(root=bridge.ROOT):
                             format="%(asctime)s %(message)s")
         install_hooks()
         with bridge.locked(root):
+            if maybe_launch_wizard(root):
+                return 0
             inherit_proxy(root)
             logging.info("托盘版启动")
             while True:

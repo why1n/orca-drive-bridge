@@ -3,6 +3,7 @@ import argparse
 import json
 import logging
 import msvcrt
+import os
 import re
 import sqlite3
 import subprocess
@@ -18,8 +19,8 @@ import yaml
 import quota
 import notify as mail
 import gmail_api
-from local_settings import ROOT, inherit_proxy
-from policy import blocked_names, plain
+from local_settings import ROOT, cli_cmd, inherit_proxy
+from policy import blocked_names, extract_task_body, plain, result_limit
 
 from adapters import Drive, Orca, handoff, remove_prompt, workspace
 from policy import (Block, ID, digest, parse, require, result_bytes, safe_path, small)
@@ -30,7 +31,7 @@ MAIL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mail")
 def config(root):
     path = safe_path(root / "config.yaml", missing=True)
     if not path.exists():
-        require(not getattr(sys, "frozen", False), "请先运行 OrcaDriveBridge.exe --init")
+        require(not getattr(sys, "frozen", False), f"请先运行 {cli_cmd()} --init")
         with path.open("xb") as f:
             f.write(small(root / "config.example.yaml"))
     cfg = yaml.safe_load(small(path).decode("utf-8-sig"))
@@ -47,12 +48,16 @@ def validate_config(cfg, root):
                 and isinstance(project.get("worktrees", {}), dict)
                 and all(isinstance(k, str) and re.fullmatch(ALIAS, k) and isinstance(v, str)
                         for k, v in project.get("worktrees", {}).items()), "项目或工作树配置无效")
+        for flag in ("allow_network", "allow_temp_dir"):
+            value = project.setdefault(flag, False)
+            require(type(value) is bool, "项目权限开关须为布尔值")
     require(all(type(cfg[k]) is bool for k in ("auto_dispatch", "auto_upload")), "开关必须是布尔值")
     require(all(re.fullmatch(r"[\w-]{10,160}", cfg[k], re.ASCII)
                 for k in ("inbox_id", "outbox_id")) and cfg["inbox_id"] != cfg["outbox_id"],
             "请在 config.yaml 填入两个不同的 Drive 文件夹 ID")
     require(re.fullmatch(r"[A-Za-z][\w-]*", cfg["remote"]) and
             type(cfg["poll_seconds"]) is int and cfg["poll_seconds"] >= 10, "remote 或轮询间隔无效")
+    cfg["max_result_bytes"] = result_limit(cfg)
     for agent, profile in cfg["agents"].items():
         require(agent in ("codex", "antigravity") and
                 re.fullmatch(r"[a-zA-Z0-9][\w.-]*", profile["model"]) and
@@ -121,6 +126,9 @@ def database(root):
           result BLOB, route TEXT, reason TEXT);
         CREATE TABLE IF NOT EXISTS mail_attempts(
           task_id TEXT, state TEXT, PRIMARY KEY(task_id, state));
+        CREATE TABLE IF NOT EXISTS rejected(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT, task_id TEXT, reason TEXT, at REAL);
     """)
     columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
     for key in ("target", "agent"):
@@ -129,7 +137,88 @@ def database(root):
     if "held" not in columns:
         # Old databases cannot distinguish manual approvals from interrupted jobs.
         db.execute("ALTER TABLE jobs ADD COLUMN held INTEGER NOT NULL DEFAULT 1")
+    if "waiting_since" not in columns:
+        db.execute("ALTER TABLE jobs ADD COLUMN waiting_since REAL")
+    if "wait_count" not in columns:
+        db.execute("ALTER TABLE jobs ADD COLUMN wait_count INTEGER NOT NULL DEFAULT 0")
+    if "soft_warn" not in columns:
+        db.execute("ALTER TABLE jobs ADD COLUMN soft_warn INTEGER NOT NULL DEFAULT 0")
     return db
+
+
+def cleanup_prompt(root, job):
+    if not job:
+        return False
+    keys = job.keys()
+    target_path = job["path"] if "path" in keys else None
+    tid = job["id"] if "id" in keys else None
+    if not target_path or not tid:
+        return False
+    try:
+        snapshot = safe_path(root / "processing" / tid / "task.txt", missing=True)
+        if not snapshot.exists():
+            return False
+        data = small(snapshot)
+        expected_sha = job["sha"] if "sha" in keys else None
+        if expected_sha and digest(data) != expected_sha:
+            return False
+        body = extract_task_body(data)
+        if not body:
+            return False
+        expected = body.encode()
+        if len(expected) <= 1500:
+            return False
+        prompt_file = safe_path(Path(target_path) / ".orca-bridge-task.txt", missing=True)
+        if prompt_file.exists() and small(prompt_file) == expected:
+            prompt_file.unlink()
+            return True
+    except Exception:
+        logging.warning("%s CLEANUP_PROMPT_SKIPPED", tid)
+    return False
+
+
+def close_job(root, db, tid, *, states=("review", "pending", "ready")):
+    placeholders = ",".join("?" for _ in states)
+    job = db.execute(f"SELECT * FROM jobs WHERE id=? AND state IN ({placeholders})",
+                     (tid, *states)).fetchone()
+    if not job:
+        return False
+    cleanup_prompt(root, job)
+    db.execute(f"UPDATE jobs SET state='closed' WHERE id=? AND state IN ({placeholders})",
+               (tid, *states))
+    return True
+
+
+def dispatch_preview(raw_text, project):
+    allow_net = bool(project.get("allow_network", False))
+    allow_tmp = bool(project.get("allow_temp_dir", False))
+    if allow_net and allow_tmp:
+        banner = "【权限警告】已开启：允许联网 / 允许临时目录（请机主重点把关）"
+    elif allow_net:
+        banner = "【权限警告】已开启：允许联网（临时目录：禁止）"
+    elif allow_tmp:
+        banner = "【权限警告】已开启：允许临时目录（联网：禁止）"
+    else:
+        banner = "【权限模式】默认受限：禁止联网 / 禁止临时目录"
+    return banner + "\n" + ("-" * 40) + "\n" + raw_text
+
+
+def upload_preview(result_text, soft_warn):
+    if not soft_warn:
+        return result_text
+    return (
+        "【安全提示】该结果命中“疑似代码/格式”规则（未命中高危凭据、路径或邮箱特征）。\n"
+        "请机主人工核对下方内容，确认无敏感信息后再决定是否放行上传，或点击「作废关闭」。\n"
+        + ("-" * 40) + "\n" + result_text
+    )
+
+
+def _decision(value):
+    if value == "close":
+        return "close"
+    if value is True or value == "approve":
+        return "approve"
+    return "defer"
 
 
 def stamp(item):
@@ -163,11 +252,23 @@ class Bridge:
         self.drive = Drive(cfg)
         self.reporter = quota.Reporter(root, self.drive, cfg)
         self.route = json.dumps([cfg[k] for k in ("remote", "inbox_id", "outbox_id")])
+        self.on_mail_result = None
 
     def update(self, tid, state, **fields):
         changes = {"state": state, **fields}
         self.db.execute("UPDATE jobs SET " + ",".join(k + "=?" for k in changes)
                         + " WHERE id=?", (*changes.values(), tid))
+
+    def _send_mail(self, cfg, root, state, tid, target, agent):
+        ok = bool(mail.send(cfg, root, state, tid, target, agent))
+        code = "" if ok else (getattr(mail, "last_error", "") or "DELIVERY_FAILED")
+        callback = self.on_mail_result
+        if callback:
+            try:
+                callback(ok, code)
+            except Exception:
+                logging.warning("邮件状态回调失败")
+        return ok
 
     def email(self, tid, state):
         if not self.cfg.get("notify_email_enabled"):
@@ -181,10 +282,36 @@ class Bridge:
                 "INSERT OR IGNORE INTO mail_attempts(task_id,state) VALUES(?,?)", (tid, state))
             # Reserve before submitting. Ambiguous mail outcomes must never be retried.
             if claimed.rowcount:
-                MAIL.submit(mail.send, self.cfg, self.root,
+                MAIL.submit(self._send_mail, self.cfg, self.root,
                             state, tid, target, agent)
         except Exception:
             logging.warning("%s MAIL QUEUE_FAILED", tid)
+
+    def record_rejected(self, name, tid, reason):
+        if not re.fullmatch(f"{ID}" + r"\.txt(?:\.txt)?", name or ""):
+            return
+        last = self.db.execute(
+            "SELECT name, reason FROM rejected ORDER BY id DESC LIMIT 1").fetchone()
+        if last and last["name"] == name and last["reason"] == reason:
+            return
+        self.db.execute(
+            "INSERT INTO rejected(name,task_id,reason,at) VALUES(?,?,?,?)",
+            (name, tid, reason, time.time()))
+        self.db.execute(
+            "DELETE FROM rejected WHERE id NOT IN "
+            "(SELECT id FROM rejected ORDER BY id DESC LIMIT 50)")
+
+    def is_worktree_busy(self, path, exclude=None):
+        target = os.path.normcase(str(path))
+        rows = self.db.execute(
+            "SELECT id, state, path FROM jobs WHERE state IN ('sending','waiting')"
+        ).fetchall()
+        for row in rows:
+            if exclude and row["id"] == exclude:
+                continue
+            if not row["path"] or os.path.normcase(row["path"]) == target:
+                return True
+        return False
 
     def receipt(self, tid, code):
         if not self.cfg["auto_upload"]:
@@ -207,6 +334,7 @@ class Bridge:
             tid = match[1]
             if counts[tid.casefold()] != 1:
                 notify(tid, "同名冲突")
+                self.record_rejected(name, tid, "同名冲突")
                 continue
             if (x.get("IsDir") or not x.get("ID") or not x.get("ModTime")
                     or x.get("MimeType", "").split(";")[0] not in
@@ -256,7 +384,9 @@ class Bridge:
                 self.stable[tid] = sig
                 status = "accepted"
             except (Block, UnicodeError) as exc:
-                notify(tid, "拒收 REJECTED " + failure(exc))
+                reason = failure(exc)
+                notify(tid, "拒收 REJECTED " + reason)
+                self.record_rejected(name, tid, reason)
                 self.receipt(tid, "REJECTED")
                 self.email(tid, "REJECTED")
                 status = "blocked"
@@ -267,16 +397,25 @@ class Bridge:
 
     def publish(self, job, folder, ask=None):
         tid, result = job["id"], job["result"]
+        soft_warn = bool(job["soft_warn"]) if "soft_warn" in job.keys() else False
         name = tid + ".result.txt"
         body = result.decode()
-        require(result_bytes(tid, body.partition("\n\n")[2].rpartition("\n\n")[0], self.cfg) == result,
+        max_file = max(65536, result_limit(self.cfg) + 1024)
+        require(result_bytes(tid, body.partition("\n\n")[2].rpartition("\n\n")[0],
+                             self.cfg, allow_source=soft_warn) == result,
                 "结果格式异常")
         file = safe_path(folder / name, missing=True)
         if job["state"] == "ready":
-            require(not file.exists() or small(file) == result, "待上传文件变化")
-            if job["held"] or not self.cfg["auto_upload"]:
+            require(not file.exists() or small(file, limit=max_file) == result, "待上传文件变化")
+            if soft_warn or job["held"] or not self.cfg["auto_upload"]:
                 self.update(tid, "ready", held=1)
-                if not (ask or confirm)(tid + " 上传到 outbox", body):
+                decision = _decision((ask or confirm)(
+                    tid + " 上传到 outbox", upload_preview(body, soft_warn)))
+                if decision == "close":
+                    close_job(self.root, self.db, tid)
+                    notify(tid, "已作废关闭")
+                    return
+                if decision != "approve":
                     return
         if not self.drive.verify(name, result):
             require(job["state"] == "ready", "上次上传未确认，请人工核对")
@@ -301,7 +440,7 @@ class Bridge:
         notify(tid, "回读通过，已归档")
         self.reporter.after_task()
 
-    def work(self, job, ask=None):
+    def work(self, job, ask=None, *, wait_after_send=True):
         tid, state = job["id"], job["state"]
         folder = self.root / "processing" / tid
         require(self.route == job["route"], "Drive 路由变更")
@@ -319,10 +458,26 @@ class Bridge:
         path = workspace(self.cfg, task, self.root)
         agent = Orca(self.cfg, path)
         if state == "pending":
+            busy = self.is_worktree_busy(path, exclude=tid)
+            if busy and ask is None:
+                return
             if job["held"] or not self.cfg["auto_dispatch"]:
                 self.update(tid, "pending", held=1)
-                if not (ask or confirm)(f"{tid} 派发至 {path}", data.decode("utf-8-sig")):
+                preview = dispatch_preview(data.decode("utf-8-sig"),
+                                           self.cfg["projects"][task["target"]])
+                if busy:
+                    preview = ("【提示】同一工作树有任务正在执行，当前不可派发（可暂缓或作废关闭）。\n"
+                               + preview)
+                decision = _decision((ask or confirm)(f"{tid} 派发至 {path}", preview))
+                if decision == "close":
+                    close_job(self.root, self.db, tid)
+                    notify(tid, "已作废关闭")
                     return
+                if decision != "approve":
+                    return
+            if self.is_worktree_busy(path, exclude=tid):
+                notify(tid, "同一工作树有任务正在执行，暂不派发")
+                return
             current = matching(self.drive.listing("in"), tid)
             require(len(current) == 1 and stamp(current[0]) == job["stamp"], "派发前任务变化")
             require(digest(self.drive.read("in", current[0]["Name"])) == job["sha"], "派发前正文变化")
@@ -332,17 +487,25 @@ class Bridge:
             session = agent.launch(task)
             self.update(tid, "sending", session=session)
             request = agent.send(task, session)
-            self.update(tid, "waiting", request=request)
+            self.update(tid, "waiting", request=request, waiting_since=time.time(), wait_count=0)
+            if not wait_after_send:
+                notify(tid, "已派发，后台等待执行")
+                return
             job = self.get(tid)
         require(str(path) == job["path"], "目标变化")
+        if not job["waiting_since"]:
+            self.update(tid, "waiting", waiting_since=time.time())
+            job = self.get(tid)
         if not agent.done(job["request"], job["session"]):
             print(tid, "仍在等待，下一轮继续", flush=True)
-            self.update(tid, "waiting")
+            self.update(tid, "waiting", wait_count=(job["wait_count"] or 0) + 1)
             return
         if len(task["body"].encode()) > 1500:
             remove_prompt(path, task["body"].encode())
-        result = agent.result(task, job["session"], job["before_sha"])
-        self.update(tid, "ready", result=result, held=job["held"] or not self.cfg["auto_upload"],
+        result, soft_warn = agent.collect_result(task, job["session"], job["before_sha"])
+        self.update(tid, "ready", result=result,
+                    held=1 if soft_warn else (job["held"] or not self.cfg["auto_upload"]),
+                    soft_warn=1 if soft_warn else 0,
                     target=task["target"], agent=task["agent"])
         notify(tid, "已取得结果")
         self.publish(self.get(tid), folder, ask)
@@ -353,23 +516,32 @@ class Bridge:
     def tick(self):
         self.stable = {}
         # Reconcile in-flight effects first. Never launch again on an uncertain send.
-        jobs = self.db.execute("""SELECT * FROM jobs WHERE state IN
-            ('sending','waiting','uploading','verified') ORDER BY rowid LIMIT 1""").fetchall()
-        if not jobs:
-            self.scan()
-            jobs = self.db.execute("""SELECT * FROM jobs WHERE state IN ('ready','pending')
-                ORDER BY state='pending', rowid""").fetchall()
+        active = self.db.execute("""SELECT * FROM jobs WHERE state IN
+            ('sending','uploading','verified') ORDER BY rowid LIMIT 1""").fetchall()
+        if active:
+            for job in active:
+                self.process(job)
+                if self.get(job["id"])["state"] not in ("pending", "ready", "review", "closed"):
+                    return
+        waiting = self.db.execute(
+            "SELECT * FROM jobs WHERE state='waiting' ORDER BY rowid").fetchall()
+        for job in waiting:
+            self.process(job)
+        self.scan()
+        jobs = self.db.execute("""SELECT * FROM jobs WHERE state IN ('ready','pending')
+            ORDER BY state='pending', rowid""").fetchall()
         for job in jobs:
             self.process(job)
-            if self.get(job["id"])["state"] not in ("pending", "ready", "review"):
+            if self.get(job["id"])["state"] not in ("pending", "ready", "review", "closed"):
                 return
 
-    def process(self, job, ask=None):
+    def process(self, job, ask=None, *, wait_after_send=True):
         tid = job["id"]
         try:
-            self.work(job, ask)
+            self.work(job, ask, wait_after_send=wait_after_send)
         except Exception as exc:
-            state = self.get(tid)["state"]
+            current = self.get(tid)
+            state = current["state"]
             logging.warning("任务=%s 阶段=%s 分类=%s", tid, state, failure(exc))
             if state in ("waiting", "uploading", "verified") and not isinstance(exc, Block):
                 raise
@@ -377,6 +549,7 @@ class Bridge:
                 logging.warning("%s POST_ARCHIVE_FAILED", tid)
                 return
             reason = failure(exc)
+            cleanup_prompt(self.root, current)
             self.update(tid, "review", reason=reason)
             notify(tid, "人工核实 REVIEW " + reason)
             self.email(tid, "REVIEW")
@@ -387,18 +560,18 @@ class Bridge:
     def audit(self, ask):
         # Same worker, snapshot verification, destination and state machine as CLI.
         require(not self.db.execute("SELECT 1 FROM jobs WHERE state IN "
-                                    "('sending','waiting','uploading','verified')").fetchone(),
+                                    "('sending','uploading','verified')").fetchone(),
                 "任务正在执行，请稍后再试")
         rows = self.db.execute("""SELECT * FROM jobs WHERE
-            (state='pending' AND (held OR ?)) OR (state='ready' AND (held OR ?))
+            (state='pending' AND (held OR ?)) OR (state='ready' AND (held OR soft_warn OR ?))
             ORDER BY rowid""", (not self.cfg["auto_dispatch"], not self.cfg["auto_upload"])).fetchall()
         for job in rows:
             if job["state"] == "pending":
                 # The persisted stamp was accepted after two stable polls. work()
                 # checks the live stamp, ID and body again after approval.
                 self.stable = {job["id"]: job["stamp"]}
-            self.process(job, ask)
-            if self.get(job["id"])["state"] in ("sending", "waiting", "uploading", "verified"):
+            self.process(job, ask, wait_after_send=False)
+            if self.get(job["id"])["state"] in ("sending", "uploading", "verified"):
                 break
         return len(rows)
 
@@ -450,9 +623,12 @@ def main():
             return 0 if ok else 1
         if args.close_review:
             require(re.fullmatch(ID, args.close_review), "无效任务号")
-            require(confirm(args.close_review, "确认已人工核实，关闭此任务且永不重发？"), "已取消")
-            require(db.execute("UPDATE jobs SET state='closed' WHERE id=? AND state='review'",
-                               (args.close_review,)).rowcount == 1, "无此待核实任务")
+            job = db.execute(
+                "SELECT * FROM jobs WHERE id=? AND state IN ('review','pending','ready')",
+                (args.close_review,)).fetchone()
+            require(job, "无此待核实或待审任务")
+            require(confirm(args.close_review, "确认关闭此任务且永不重发？"), "已取消")
+            require(close_job(ROOT, db, args.close_review), "无此待核实或待审任务")
             return 0
         cfg = config(ROOT)
         app = Bridge(ROOT, db, cfg)
