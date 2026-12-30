@@ -1,0 +1,20 @@
+# Copy to config.yaml and edit locally. Use absolute paths or exe names on PATH.
+orca: orca.exe
+rclone: rclone.exe
+remote: gdrive
+inbox_id: ''
+outbox_id: ''
+poll_seconds: 60
+auto_dispatch: false
+auto_upload: false
+blocked_names: ["Confidential", "PrivateVault"]
+agents:
+  codex: {model: gpt-6.3-astra, effort: medium}
+  antigravity: {model: gemini-4-neon, effort: medium}
+# Replace with a registered local Git checkout. Named worktrees must share its repository.
+projects:
+  demo:
+    path: '%USERPROFILE%\Projects\demo'
+    worktrees: {}  # example: {review: '%USERPROFILE%\Projects\review'}
+quota_report_enabled: false
+quota_report_interval_minutes: 15

@@ -1,0 +1,58 @@
+"""Local-only launch settings used by both the tray and console."""
+import os
+import re
+import subprocess
+from pathlib import Path
+
+import yaml
+
+from policy import Block, require, safe_path, small
+
+ROOT = Path(__file__).absolute().parent
+
+
+def inherit_proxy(root):
+    """Read two literal SET values only. Never execute the batch file."""
+    path = safe_path(root / "local_env.bat", missing=True)
+    if not path.exists():
+        return
+    for line in small(path).decode("utf-8-sig").splitlines():
+        match = re.fullmatch(r'(?i)@?set[ \t]+("?)((?:https?)_proxy)=([^"\r\n]*)\1', line.strip())
+        if match:
+            os.environ[match[2].upper()] = match[3]
+
+
+def executable(value, cfg=None):
+    require(isinstance(value, str) and value, "请填写工具路径")
+    path = Path(os.path.expandvars(value))
+    if not path.is_absolute():
+        require(path.name == value and value.lower().endswith(".exe"), "请填绝对路径或 exe 名称")
+        # No implicit search in the current project directory.
+        for folder in os.get_exec_path():
+            directory = Path(folder.strip('"'))
+            if directory.is_absolute() and directory != ROOT and (directory / path).is_file():
+                path = directory / path
+                break
+    return safe_path(path, cfg=cfg)
+
+
+def setup():
+    inherit_proxy(ROOT)
+    src = safe_path(ROOT / "config.yaml", missing=True)
+    cfg = yaml.safe_load(small(src if src.exists() else ROOT / "config.example.yaml"))
+    remote = cfg["remote"]
+    require(re.fullmatch(r"[A-Za-z][\w-]*", remote), "remote 名称无效")
+    exe = executable(cfg["rclone"], cfg)
+    conf = Path(os.environ["APPDATA"]) / "rclone" / "rclone.conf"
+    print(f"Create remote {remote} (type drive). Save, then quit with q.")
+    subprocess.run([exe, "config", "--config", conf], check=True)
+    subprocess.run([exe, "about", remote + ":", "--config", conf,
+                    "--ask-password=false", "--retries", "1"], stdout=subprocess.DEVNULL, check=True)
+    print("Drive connection OK.")
+
+
+if __name__ == "__main__":
+    try:
+        setup()
+    except (Block, OSError, subprocess.CalledProcessError, KeyError, yaml.YAMLError):
+        raise SystemExit("Check config.yaml, rclone.exe and OAuth authorization.")
