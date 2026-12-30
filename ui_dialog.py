@@ -8,8 +8,19 @@ def main():
     from tkinter import ttk, scrolledtext
 
     payload = json.loads(sys.stdin.buffer.read())
-    title, body, approve = payload[:3]
-    close_label = payload[3] if len(payload) > 3 else None
+    if isinstance(payload, dict):
+        title = payload["title"]
+        body = payload["body"]
+        approve = payload.get("approve")
+        close_label = payload.get("close")
+        cancel_label = payload.get("cancel")
+    else:
+        title, body, approve = payload[:3]
+        close_label = payload[3] if len(payload) > 3 else None
+        cancel_label = payload[4] if len(payload) > 4 else None
+    if not cancel_label:
+        cancel_label = "Defer" if (approve or close_label) else "OK"
+
     window = tk.Tk()
     decision = b""
     try:
@@ -37,8 +48,7 @@ def main():
             ttk.Button(bar, text=approve, command=accept).pack(side="right")
         if close_label:
             ttk.Button(bar, text=close_label, command=close_task).pack(side="right", padx=(0, 8))
-        ttk.Button(bar, text="暂缓" if (approve or close_label) else "确定",
-                   command=window.quit).pack(side="right", padx=8)
+        ttk.Button(bar, text=cancel_label, command=window.quit).pack(side="right", padx=8)
         window.protocol("WM_DELETE_WINDOW", window.quit)
         window.bind("<Escape>", lambda event: window.quit())
         window.report_callback_exception = lambda *_: window.quit()

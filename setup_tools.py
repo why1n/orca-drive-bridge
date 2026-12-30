@@ -4,6 +4,8 @@ import os
 import re
 import string
 import shutil
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -11,9 +13,13 @@ from urllib.request import ProxyHandler, build_opener, getproxies
 
 import yaml
 
+import i18n
+from i18n import t
 from adapters import Drive, run, workspace
 from local_settings import cli_cmd, executable, tray_cmd
-from policy import ALIAS, Block, require, safe_path, small
+from policy import AGENT_ID, ALIAS, Block, MODEL_ID, require, require_code, safe_path, small
+
+EFFORTS = ("low", "medium", "high", "xhigh")
 
 
 def detect(name):
@@ -49,40 +55,45 @@ def detect(name):
     return None
 
 
-def choose(title, values):
-    require(values, title + "无可用选项")
+def choose_key(title, items):
+    """Present numbered options (key, label) and return the internal key."""
+    require(items, t("setup.no_options", title=title))
     print(title)
-    for index, value in enumerate(values, 1):
-        print(f"  {index}. {value}")
+    for index, (_, label) in enumerate(items, 1):
+        print(f"  {index}. {label}")
     while True:
-        answer = input("输入序号（回车选 1）> ").strip() or "1"
-        if answer.isdecimal() and 1 <= int(answer) <= len(values):
-            return values[int(answer) - 1]
-        print("请输入列表中的序号。")
+        answer = input(t("setup.choose_prompt")).strip() or "1"
+        if answer.isdecimal() and 1 <= int(answer) <= len(items):
+            return items[int(answer) - 1][0]
+        print(t("setup.choose_invalid"))
+
+
+def choose(title, values):
+    return choose_key(title, [(value, value) for value in values])
 
 
 def folder_id(value):
     value = value.strip()
     if value.startswith("https://"):
         url = urlsplit(value)
-        require(url.netloc == "drive.google.com", "请粘贴 Google Drive 文件夹链接")
+        require(url.netloc == "drive.google.com", t("setup.folder_link_invalid"))
         match = re.search(r"/folders/([\w-]+)/?$", url.path, re.ASCII)
-        require(match, "链接中没有 folders/ 文件夹编号")
+        require(match, t("setup.folder_no_id"))
         value = match[1]
-    require(re.fullmatch(r"[\w-]{10,160}", value, re.ASCII), "文件夹 ID 格式错误")
+    require(re.fullmatch(r"[\w-]{10,160}", value, re.ASCII), t("setup.folder_id_invalid"))
     return value
 
 
-def check_network(proxy):
+def check_network(proxy, *, timeout=10):
     if proxy:
         url = urlsplit(proxy)
         require(url.scheme == "http" and url.hostname and url.port and not url.username
                 and not url.password and url.path in ("", "/") and not url.query and not url.fragment
                 and re.fullmatch(r"http://[a-zA-Z0-9.\-:\[\]]+/?", proxy),
-                "请使用 http://主机:端口 格式的代理")
+                t("setup.proxy_format"))
     opener = build_opener(ProxyHandler({"https": proxy} if proxy else {}))
-    with opener.open("https://www.googleapis.com/discovery/v1/apis/drive/v3/rest", timeout=10) as response:
-        require(response.status == 200, "Google HTTPS 不可达")
+    with opener.open("https://www.googleapis.com/discovery/v1/apis/drive/v3/rest", timeout=timeout) as response:
+        require(response.status == 200, t("setup.google_unreachable"))
 
 
 def proxy_address():
@@ -96,18 +107,25 @@ def setup_proxy(root):
     if proxy and "://" not in proxy:
         proxy = "http://" + proxy
     if path.exists():
-        print("沿用现有 local_env.bat，不修改。")
+        print(t("setup.proxy_keep_existing"))
         check_network(proxy)
         return
+    # Skip asking about an HTTP proxy when direct Google HTTPS already works.
+    try:
+        check_network("")
+        print(t("setup.proxy_direct_ok"))
+        return
+    except Exception:
+        pass
     while True:
-        print("检测到代理。" if proxy else "未发现系统代理。")
-        value = input("HTTP 代理地址（回车沿用，- 直连）> ").strip()
+        print(t("setup.proxy_detected", proxy=proxy) if proxy else t("setup.proxy_not_detected"))
+        value = input(t("setup.proxy_prompt")).strip()
         selected = "" if value == "-" else value or proxy
         try:
             check_network(selected)
             break
         except Exception:
-            print("连接 Google 失败，请检查网络，或输入 http://主机:端口 再试。")
+            print(t("setup.proxy_failed"))
     if selected or value == "-":
         with path.open("x", encoding="utf-8") as stream:
             for key in ("HTTP_PROXY", "HTTPS_PROXY"):
@@ -120,43 +138,64 @@ def setup_proxy(root):
 
 def orca_list(exe, action, *args):
     packet = json.loads(run([exe, "agent", action, *args, "--environment", "local", "--json"]))
-    require(packet.get("ok") is True, "请先启动 Orca 并登录")
+    require(packet.get("ok") is True, t("setup.orca_login"))
     return packet["result"]
 
 
 def installed(exe):
-    rows = orca_list(exe, "installed")["agents"]
-    return [row["id"] for row in rows if row["id"] in ("codex", "antigravity")]
+    rows = orca_list(exe, "installed").get("agents", [])
+    return [row["id"] for row in rows
+            if isinstance(row, dict) and isinstance(row.get("id"), str)
+            and re.fullmatch(AGENT_ID, row["id"])]
 
 
 def models(exe, agent):
     result = orca_list(exe, "models", "--agent", agent)
-    require(result.get("agent") == agent, "代理模型列表不匹配")
+    require(result.get("agent") == agent, t("setup.orca_models_mismatch"))
     choices = {}
-    for row in result["models"]:
-        if not re.fullmatch(r"[a-zA-Z0-9][\w.-]*", row["id"]):
+    for row in result.get("models", []):
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+            continue
+        if not re.fullmatch(MODEL_ID, row["id"]):
             continue
         levels = [e.get("value") if isinstance(e, dict) else e for e in row.get("efforts") or []]
-        levels = [e for e in levels if e in ("low", "medium", "high", "xhigh")]
+        levels = [e for e in levels if e in EFFORTS]
         if levels:
             levels.sort(key=lambda e: e != row.get("defaultEffort"))
-            choices[row["id"]] = levels
+        choices[row["id"]] = levels
     return choices
 
 
 def select_agents(exe):
-    agents = installed(exe)
+    while True:
+        try:
+            agents = installed(exe)
+        except Exception as exc:
+            print(f"{exc}")
+            agents = []
+        if agents:
+            break
+        print(t("setup.no_agents_found"))
+        input(t("setup.retry_prompt"))
     selected = {}
     while agents:
-        name = choose("选择代理", agents)
-        choices = models(exe, name)
-        model = choose("选择模型", list(choices))
-        level = choose("选择思考强度", choices[model])
-        selected[name] = dict(model=model, effort=level)
+        name = choose(t("setup.choose_agent"), agents)
+        try:
+            choices = models(exe, name)
+        except Exception:
+            choices = {}
+        profile = {}
+        if choices:
+            model_keys = list(choices)
+            model = choose(t("setup.choose_model"), model_keys)
+            profile["model"] = model
+            if choices[model]:
+                profile["effort"] = choose(t("setup.choose_effort"), choices[model])
+        selected[name] = profile
         agents.remove(name)
-        if agents and input("同时配置另一个代理？[y/N] ").strip().lower() != "y":
+        if agents and input(t("setup.add_another_agent")).strip().lower() != "y":
             break
-    require(selected, "请在 Orca 中安装 Codex 或 Antigravity")
+    require_code(selected, "AGENTS_REQUIRED")
     return selected
 
 
@@ -168,17 +207,15 @@ def remote_command(cfg, *args, timeout=100):
 
 def authorize(cfg):
     remote = cfg["remote"]
-    require(re.fullmatch(r"[a-zA-Z][\w-]*", remote, re.ASCII), "remote 名称无效")
+    require_code(re.fullmatch(r"[a-zA-Z][\w-]*", remote, re.ASCII), "REMOTE_INVALID")
     rows = remote_command(cfg, "listremotes", "--long").decode().splitlines()
     matches = [row.split() for row in rows if row.split() and
                row.split()[0].casefold() == remote.casefold() + ":"]
     if matches:
-        require(matches == [[remote + ":", "drive"]], "remote 已占用，请改用其他名称")
+        require(matches == [[remote + ":", "drive"]], t("setup.remote_taken"))
         return
-    print("将在浏览器授权 Google Drive，建议优先使用独立的 Google 专用小号作为中转网盘。")
-    print("提示：默认向导不会在 rclone.conf 写入自定义 client_id；若后续启用 Gmail API，"
-          "需自行准备 Google Cloud 桌面应用（Desktop app）OAuth 客户端 JSON 放到 data/gmail_client.json。"
-          "Google 外部测试（Testing）模式的刷新令牌 7 天必过期，过期后需重新授权。")
+    print(t("setup.auth_drive_notice"))
+    print(t("setup.auth_gmail_optional_notice"))
     remote_command(cfg, "config", "create", remote, "drive", "scope=drive",
                    "config_is_local=true", "config_team_drive=false", "--no-output", timeout=300)
 
@@ -189,7 +226,8 @@ def create_folders(cfg):
             rows = json.loads(remote_command(cfg, "lsjson", parent, "--dirs-only",
                                              "--drive-skip-shortcuts"))
             matches = [x for x in rows if x["Name"].casefold() == name.casefold()]
-            require(len(matches) <= 1 and all(x["Name"] == name for x in matches), "云盘存在同名目录")
+            require(len(matches) <= 1 and all(x["Name"] == name for x in matches),
+                    t("setup.drive_dup_dir"))
             return matches
 
         path = parent + name
@@ -197,7 +235,7 @@ def create_folders(cfg):
         if not matches:
             remote_command(cfg, "mkdir", path, "--drive-skip-shortcuts")
             matches = find()
-        require(matches and matches[0].get("ID"), "未取得 Drive 目录 ID")
+        require(matches and matches[0].get("ID"), t("setup.drive_no_id"))
         return path + "/", folder_id(matches[0]["ID"])
 
     base, _ = ensure(cfg["remote"] + ":", "Orca_Bridge")
@@ -235,45 +273,114 @@ def is_empty_template(root, path):
     return False
 
 
+def launch_tray(root):
+    if getattr(sys, "frozen", False):
+        exe = root / "OrcaDriveBridge.exe"
+        cmd = [str(exe)] if exe.is_file() else [sys.executable]
+    else:
+        exe = Path(sys.executable)
+        pyw = exe.with_name("pythonw.exe")
+        cmd = [str(pyw if pyw.is_file() else exe), "-X", "utf8", str(root / "tray_bridge.py")]
+    subprocess.Popen(cmd, cwd=str(root), shell=False,
+                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def _prompt_tool(tool, cfg):
+    while True:
+        candidate = detect(tool)
+        placeholder = str(candidate) if candidate else t("setup.tool_missing_placeholder")
+        if not candidate:
+            print(t(f"setup.tool_install_hint_{tool}"))
+        reply = input(t("setup.tool_prompt", tool=tool, candidate=placeholder)).strip().strip('"')
+        chosen = reply or (str(candidate) if candidate else "")
+        try:
+            require_code(chosen, "TOOL_PATH_REQUIRED")
+            return str(executable(chosen, cfg))
+        except Exception as exc:
+            print(t("setup.tool_invalid", reason=str(exc)))
+            print(t(f"setup.tool_install_hint_{tool}"))
+
+
+def _prompt_project(cfg, root):
+    while True:
+        target = input(t("setup.project_alias_prompt")).strip() or "demo"
+        if re.fullmatch(ALIAS, target):
+            break
+        print(t("setup.project_alias_invalid"))
+    while True:
+        project = input(t("setup.project_path_prompt")).strip().strip('"')
+        cfg["projects"] = {target: {"path": project, "worktrees": {},
+                                    "allow_network": False, "allow_temp_dir": False}}
+        try:
+            workspace(cfg, {"target": target}, root)
+            return target
+        except Exception as exc:
+            print(t("setup.project_path_invalid", reason=str(exc)))
+
+
+def _prompt_remote(cfg):
+    while True:
+        cfg["remote"] = input(t("setup.remote_prompt")).strip() or "gdrive"
+        try:
+            authorize(cfg)
+            return
+        except Exception as exc:
+            print(t("setup.remote_failed", reason=str(exc)))
+
+
+def _prompt_folders(cfg):
+    mode = choose_key(t("setup.folder_title"), [
+        ("auto", t("setup.folder_auto")),
+        ("manual", t("setup.folder_manual")),
+    ])
+    if mode == "auto":
+        cfg["inbox_id"], cfg["outbox_id"] = create_folders(cfg)
+        return
+    while True:
+        ids = {}
+        for side in ("inbox", "outbox"):
+            while True:
+                raw = input(t("setup.folder_input_prompt", side=side))
+                try:
+                    ids[side] = folder_id(raw)
+                    break
+                except Exception as exc:
+                    print(t("setup.folder_invalid", reason=str(exc)))
+        if ids["inbox"] != ids["outbox"]:
+            cfg["inbox_id"], cfg["outbox_id"] = ids["inbox"], ids["outbox"]
+            return
+        print(t("setup.folder_same_error"))
+
+
 def initialize(root):
     path = safe_path(root / "config.yaml", missing=True)
     replacing_template = path.exists() and is_empty_template(root, path)
     if path.exists() and not replacing_template:
-        print(f"已有 config.yaml，保留全部设置。需要检查时运行 {cli_cmd()} --doctor。")
+        i18n.set_language(i18n.detect_language(root))
+        print(t("setup.existing_config", cmd=cli_cmd()))
         return
+    lang = choose_key("Language / 语言", [("en", "English (default)"), ("zh-CN", "简体中文")])
+    i18n.set_language(lang)
     if replacing_template:
-        print("检测到自动生成的空白模板 config.yaml，将继续首次配置向导。")
-    print("首次设置 · 已有用户配置不会覆盖。Ctrl+C 可取消。")
-    print("建议：优先使用独立的 Google 专用小号做中转网盘；Google 外部测试（Testing）模式刷新令牌 7 天必过期，"
-          "且默认 --init 不会在 rclone.conf 写入自定义 client_id（启用 Gmail API 需自行准备 Desktop app JSON）。")
+        print(t("setup.blank_template"))
+    print(t("setup.banner"))
+    print(t("setup.account_tip"))
     cfg = yaml.safe_load(small(root / "config.example.yaml"))
+    cfg["language"] = lang
     for tool in ("git", "rclone", "orca"):
-        candidate = detect(tool)
-        reply = input(f"{tool} 路径（回车使用 {candidate or '请手动填写 exe 路径'}）> ").strip().strip('"')
-        require(reply or candidate, "未找到工具，请先安装")
-        cfg[tool] = str(executable(reply or str(candidate), cfg))
+        cfg[tool] = _prompt_tool(tool, cfg)
     cfg["agents"] = select_agents(cfg["orca"])
-    target = input("项目英文代号（默认 demo）> ").strip() or "demo"
-    require(re.fullmatch(ALIAS, target), "项目代号请以英文字母开头")
-    project = input("已在 Orca 登记的 Git 根目录 > ").strip().strip('"')
-    cfg["projects"] = {target: {"path": project, "worktrees": {},
-                                "allow_network": False, "allow_temp_dir": False}}
-    workspace(cfg, {"target": target}, root)
+    _prompt_project(cfg, root)
     setup_proxy(root)
-    cfg["remote"] = input("Drive remote 名称（回车使用 gdrive）> ").strip() or "gdrive"
-    authorize(cfg)
-    if choose("Drive 文件夹", ["创建或使用 Orca_Bridge/inbox 和 outbox", "粘贴已有链接或 ID"]).startswith("创建"):
-        cfg["inbox_id"], cfg["outbox_id"] = create_folders(cfg)
-    else:
-        for side in ("inbox", "outbox"):
-            cfg[side + "_id"] = folder_id(input(side + " 链接或 ID > "))
+    _prompt_remote(cfg)
+    _prompt_folders(cfg)
     import bridge
     bridge.validate_config(cfg, root)
     drive = Drive(cfg)
     drive.listing("in")
     drive.listing("out")
     if replacing_template:
-        require(is_empty_template(root, path), "config.yaml 已被修改，停止覆盖")
+        require(is_empty_template(root, path), t("setup.config_modified"))
         with tempfile.TemporaryDirectory(dir=root) as folder:
             tmp = Path(folder) / "config.yaml"
             with tmp.open("x", encoding="utf-8") as stream:
@@ -282,25 +389,50 @@ def initialize(root):
     else:
         with path.open("x", encoding="utf-8") as stream:
             yaml.safe_dump(cfg, stream, allow_unicode=True, sort_keys=False)
-    print(f"配置完成，默认人工审核。双击 {tray_cmd()} 启动（体检命令：{cli_cmd()} --doctor）。")
+    print(t("setup.done"))
+    print(t("setup.done_commands", tray_cmd=tray_cmd(), cli_cmd=cli_cmd()))
+    try:
+        start_now = input(t("setup.launch_tray_prompt")).strip().lower()
+    except EOFError:
+        start_now = "n"
+    if start_now in ("", "y", "yes"):
+        launch_tray(root)
+        print(t("setup.tray_overflow_hint"))
 
 
 def check_orca(cfg):
     exe = executable(cfg["orca"], cfg)
     agents = installed(exe)
+    need_model_flag = False
+    need_effort_flag = False
     for name, profile in cfg["agents"].items():
-        require(name in agents, "代理未安装")
-        choices = models(exe, name)
-        require(profile["effort"] in choices.get(profile["model"], []), "模型或强度不可用")
-    for action, flags in {"launch": ["--worktree", "--surface", "--agent", "--model", "--effort"],
+        require(name in agents, t("setup.agent_not_installed"))
+        model = profile.get("model")
+        effort = profile.get("effort")
+        if model:
+            need_model_flag = True
+            choices = models(exe, name)
+            require(model in choices, t("setup.model_or_effort_unavailable"))
+            if effort:
+                need_effort_flag = True
+                require(effort in choices[model], t("setup.model_or_effort_unavailable"))
+        elif effort:
+            need_effort_flag = True
+    launch_flags = ["--worktree", "--surface", "--agent"]
+    if need_model_flag:
+        launch_flags.append("--model")
+    if need_effort_flag:
+        launch_flags.append("--effort")
+    for action, flags in {"launch": launch_flags,
                           "send": ["--text"], "wait": ["--timeout"], "read": ["--limit"]}.items():
         help_text = run([exe, "agent", action, "--help"]).decode()
         require(all(flag in help_text for flag in [*flags, "--json", "--environment"]),
-                "Orca 参数不兼容")
+                t("setup.orca_flags_incompatible"))
 
 
 def doctor(root, emit=print):
     import bridge
+    i18n.set_language(i18n.detect_language(root))
     passed = True
 
     def check(title, hint, action):
@@ -309,33 +441,34 @@ def doctor(root, emit=print):
             value = action()
         except Exception as exc:
             passed = False
-            emit(f"[失败] {title} · {bridge.failure(exc)}。{hint}")
+            emit(t("doctor.fail", title=title, reason=bridge.failure(exc), hint=hint))
             return None
-        emit("[通过] " + title)
+        emit(t("doctor.pass", title=title))
         return value
 
     def settings():
         safe_path(root / "config.yaml")
         return bridge.config(root)
 
-    cfg = check("配置文件", "运行 --init 或核对配置与模板。", settings)
-    check("代理或直连 Google HTTPS", "检查 local_env.bat 和代理端口。",
+    cfg = check(t("doctor.check.config"), t("doctor.hint.config"), settings)
+    check(t("doctor.check.network"), t("doctor.hint.network"),
           lambda: check_network(proxy_address()))
     if cfg is None:
-        emit("[跳过] 配置无效，无法检查 Drive、Git 与 Orca。")
+        emit(t("doctor.skip_config"))
         return False
-    drive = check("rclone 与 Drive remote", "检查工具路径和 Drive 授权。", lambda: Drive(cfg))
+    drive = check(t("doctor.check.rclone"), t("doctor.hint.rclone"), lambda: Drive(cfg))
     if drive is not None:
-        check("inbox 读取", "核对 inbox_id 和读取权限。", lambda: drive.listing("in"))
-        check("outbox 写入与回读", "核对 outbox_id、写入权限和可用空间。", drive.probe)
+        check(t("doctor.check.inbox"), t("doctor.hint.inbox"), lambda: drive.listing("in"))
+        check(t("doctor.check.outbox"), t("doctor.hint.outbox"), drive.probe)
     else:
-        emit("[跳过] Drive 不可用，未读写云盘。")
+        emit(t("doctor.skip_drive"))
     for name, project in cfg["projects"].items():
         for tree in [None, *project.get("worktrees", {})]:
             task = {"target": name}
             if tree is not None:
                 task["worktree"] = tree
-            check("Git 仓库 " + name + ("/" + tree if tree else ""),
-                  "检查 Git、仓库根目录及工作树归属。", lambda: workspace(cfg, task, root))
-    check("Orca CLI、代理与模型", "启动 Orca，核对版本、模型和思考强度。", lambda: check_orca(cfg))
+            label = name + ("/" + tree if tree else "")
+            check(t("doctor.check.git", name=label),
+                  t("doctor.hint.git"), lambda task=task: workspace(cfg, task, root))
+    check(t("doctor.check.orca"), t("doctor.hint.orca"), lambda: check_orca(cfg))
     return passed

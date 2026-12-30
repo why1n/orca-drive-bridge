@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import subprocess
+import tempfile
 import threading
 import time
 import re
@@ -13,12 +14,57 @@ from contextlib import closing, nullcontext
 from pathlib import Path
 
 import bridge
+import i18n
+import quota
+import setup_tools
+from i18n import t
 from local_settings import cli_cmd, inherit_proxy
 from policy import Block, safe_path, small
 
 NAME = "Orca Drive Bridge"
 COLORS = {"running": "#09835D", "pending": "#2563EB", "paused": "#BD7500", "error": "#C93842"}
 AUTH_MAIL_CODES = {"TOKEN_HTTP_400", "TOKEN_HTTP_401", "AUTH_REQUIRED", "REFRESH_FAILED", "AUTH_FAILED"}
+
+REASON_CODES = {
+    "CLI_FAILED", "TIMEOUT", "LOCAL_IO", "INVALID_DATA", "INTERNAL_ERROR",
+    "SESSION_MISMATCH", "REQUEST_MISMATCH", "SEND_UNCERTAIN", "READBACK_UNCONFIRMED",
+    "DUPLICATE_NAME", "SOURCE_CONFLICT", "SNAPSHOT_CONFLICT", "UPLOAD_UNCONFIRMED",
+    "ROUTE_CHANGED", "TASK_CHANGED", "SUSPECTED_PATH_OR_URL", "INVALID_URL",
+    "PROTECTED_DIR", "SUSPECTED_SECRET", "SUSPECTED_EMAIL", "SOURCE_LIKE",
+    "REPLY_INVALID", "RESTRICTED_COMMAND", "MISSING_END", "INVALID_HEADER",
+    "INVALID_FIELD", "UNAUTHORIZED_TARGET_OR_AGENT", "UNAUTHORIZED_WORKTREE",
+    "SIZE_EXCEEDED", "TASK_TOO_LARGE", "CONTROL_CHAR", "FILENAME_ID_MISMATCH",
+    "INVALID_HANDOFF_FLAG",
+}
+
+LEGACY_REASON_KEYWORDS = (
+    ("会话", "SESSION_MISMATCH"),
+    ("请求", "REQUEST_MISMATCH"),
+    ("发送意图", "SEND_UNCERTAIN"),
+    ("回读", "READBACK_UNCONFIRMED"),
+    ("同名冲突", "DUPLICATE_NAME"),
+    ("来源冲突", "SOURCE_CONFLICT"),
+    ("冲突", "SNAPSHOT_CONFLICT"),
+    ("上传", "UPLOAD_UNCONFIRMED"),
+    ("路由", "ROUTE_CHANGED"),
+    ("任务变化", "TASK_CHANGED"),
+    ("路径", "SUSPECTED_PATH_OR_URL"),
+    ("网址", "INVALID_URL"),
+    ("保护", "PROTECTED_DIR"),
+    ("密钥", "SUSPECTED_SECRET"),
+    ("邮箱", "SUSPECTED_EMAIL"),
+    ("源码", "SOURCE_LIKE"),
+    ("回复", "REPLY_INVALID"),
+    ("受限指令", "RESTRICTED_COMMAND"),
+    ("END", "MISSING_END"),
+    ("任务头", "INVALID_HEADER"),
+    ("字段", "INVALID_FIELD"),
+    ("未授权", "UNAUTHORIZED_TARGET_OR_AGENT"),
+    ("超限", "SIZE_EXCEEDED"),
+    ("控制字符", "CONTROL_CHAR"),
+    ("文件名", "FILENAME_ID_MISMATCH"),
+    ("交接开关", "INVALID_HANDOFF_FLAG"),
+)
 
 
 def draw_icon(state):
@@ -33,7 +79,7 @@ def draw_icon(state):
                 raise ValueError("Missing full-size artwork")
             img = source.ico.getimage((256, 256)).convert("RGBA")
     except (Block, OSError, ValueError, SyntaxError):
-        logging.warning("自定义图标不可用，使用内置托盘图标")
+        logging.warning("Custom icon unavailable; using fallback icon")
         return _fallback_icon(state)
 
     draw = ImageDraw.Draw(img)
@@ -71,12 +117,12 @@ def install_hooks():
         # Never format the exception, stack, filenames, locals or thread names.
         while tb and tb.tb_next:
             tb = tb.tb_next
-        logging.error("未捕获异常 来源=%s 分类=%s 行号=%d", origin,
-                      bridge.failure(error) if not isinstance(error, Block) else "POLICY",
+        logging.error("unhandled_exception origin=%s category=%s line=%d", origin,
+                      bridge.failure_code(error) if not isinstance(error, Block) else "POLICY",
                       tb.tb_lineno if tb else 0)
 
-    sys.excepthook = lambda kind, error, tb: report("主线程", error, tb)
-    threading.excepthook = lambda args: report("后台线程", args.exc_value, args.exc_traceback)
+    sys.excepthook = lambda kind, error, tb: report("main_thread", error, tb)
+    threading.excepthook = lambda args: report("worker_thread", args.exc_value, args.exc_traceback)
 
 
 def guarded(callback):
@@ -84,7 +130,7 @@ def guarded(callback):
         try:
             callback()
         except Exception:
-            logging.warning("托盘菜单操作失败，继续运行")
+            logging.warning("tray_menu_action_failed")
     return invoke
 
 
@@ -92,76 +138,91 @@ def menu(ui, tray):
     def item(label, action):
         return ui.MenuItem(label, guarded(action))
     return ui.Menu(
-        item("立即更新并上传额度快照", tray.refresh),
-        item(lambda _: "恢复轮询" if tray.paused else "暂停轮询", tray.toggle),
+        item(lambda _: t("tray.menu.status"), lambda: tray.request("status")),
+        item(lambda _: t("tray.menu.audit"), lambda: tray.request("audit")),
+        item(lambda _: t("tray.menu.reviews"), lambda: tray.request("reviews")),
         ui.Menu.SEPARATOR,
-        item("审核待确认任务", lambda: tray.request("audit")),
-        item("查看异常任务", lambda: tray.request("reviews")),
-        item("重新加载配置", lambda: tray.request("reload")),
-        item("运行环境体检", lambda: tray.request("doctor")),
+        item(lambda _: t("tray.menu.resume") if tray.paused else t("tray.menu.pause"), tray.toggle),
+        item(lambda _: t("tray.menu.sample"), lambda: tray.request("sample")),
+        item(lambda _: t("tray.menu.doctor"), lambda: tray.request("doctor")),
+        item(lambda _: t("tray.menu.reload"), lambda: tray.request("reload")),
         ui.Menu.SEPARATOR,
-        item("打开运行日志", lambda: tray.open("logs/bridge.log")),
-        item("打开配置文件", lambda: tray.open("config.yaml")),
-        item("打开项目目录", lambda: tray.open("")),
+        item(lambda _: t("tray.menu.quota"), tray.refresh),
+        item(lambda _: t("meta.switch_label"), tray.switch_language),
         ui.Menu.SEPARATOR,
-        item("退出", tray.exit),
+        item(lambda _: t("tray.menu.open_log"), lambda: tray.open("logs/bridge.log")),
+        item(lambda _: t("tray.menu.open_config"), lambda: tray.open("config.yaml")),
+        item(lambda _: t("tray.menu.open_folder"), lambda: tray.open("")),
+        ui.Menu.SEPARATOR,
+        item(lambda _: t("tray.menu.exit"), tray.exit),
     )
 
 
-def review_summary(reason):
-    # Old databases may contain raw messages. Never display stored text directly.
-    if reason in ("CLI_FAILED", "TIMEOUT", "LOCAL_IO", "INVALID_DATA", "INTERNAL_ERROR"):
-        return {"CLI_FAILED": "工具调用失败", "TIMEOUT": "调用超时", "LOCAL_IO": "本地读写失败",
-                "INVALID_DATA": "返回数据无效", "INTERNAL_ERROR": "内部处理异常"}[reason]
-    for keyword, summary in (("会话", "会话校验失败"), ("请求", "请求校验失败"),
-                             ("发送意图", "无法确认是否已发送，请勿重复派发"),
-                             ("回读", "云盘回读未确认"), ("同名冲突", "云盘存在同名冲突文件"),
-                             ("来源冲突", "任务号或来源冲突，请新建任务"),
-                             ("冲突", "文件或任务冲突"),
-                             ("上传", "上传状态需核实"), ("路由", "云盘路由已变化"),
-                             ("任务变化", "任务在派发前发生变化"), ("路径", "路径或网址未通过校验"),
-                             ("网址", "网址格式无效或为内网地址"),
-                             ("保护", "涉及受保护目录"), ("密钥", "疑似敏感信息"),
-                             ("邮箱", "疑似邮箱"), ("源码", "摘要可能包含代码或日志"),
-                             ("回复", "回复归属或格式异常"), ("受限指令", "包含受限指令或命令"),
-                             ("END", "缺少唯一 END 结束行"), ("任务头", "任务头缺失或格式异常"),
-                             ("字段", "任务字段无效或重复"), ("未授权", "项目、代理或工作树未授权"),
-                             ("超限", "文件或内容超过大小上限"), ("控制字符", "包含非法控制字符"),
-                             ("文件名", "文件名与任务号不符"), ("交接开关", "交接开关须为布尔值")):
-        if keyword in (reason or ""):
-            return summary
-    return "需核实任务状态，详情请查本地脱敏日志。"
+def review_summary(reason, lang=None):
+    # Prioritize fixed error codes; keep legacy Chinese keyword fallback for old SQLite databases.
+    if reason in REASON_CODES:
+        return t("reason." + reason, lang)
+    text = reason or ""
+    for keyword, code in LEGACY_REASON_KEYWORDS:
+        if keyword in text:
+            return t("reason." + code, lang)
+    return t("reason.UNKNOWN", lang)
 
 
-def format_wait(seconds):
+def format_wait(seconds, lang=None):
     seconds = max(0, int(seconds))
     if seconds < 60:
-        return f"{seconds}秒"
+        return t("tray.wait.sec", lang, n=seconds)
     minutes, _ = divmod(seconds, 60)
     if minutes < 60:
-        return f"{minutes}分钟"
+        return t("tray.wait.min", lang, n=minutes)
     hours, minutes = divmod(minutes, 60)
-    return f"{hours}小时{minutes}分" if minutes else f"{hours}小时"
+    return t("tray.wait.hm", lang, h=hours, m=minutes) if minutes else t("tray.wait.h", lang, h=hours)
+
+
+def persist_language(root, lang):
+    """Safely update or insert the top-level language line in config.yaml."""
+    path = safe_path(root / "config.yaml", missing=True)
+    if not path.exists():
+        return False
+    raw = small(path).decode("utf-8-sig")
+    eol = "\r\n" if "\r\n" in raw else "\n"
+    lines = raw.splitlines()
+    replaced = False
+    for index, line in enumerate(lines):
+        if re.match(r"^[ \t]*language[ \t]*:", line):
+            lines[index] = f"language: {lang}"
+            replaced = True
+            break
+    if not replaced:
+        lines.insert(0, f"language: {lang}")
+    updated = eol.join(lines) + eol
+    with tempfile.TemporaryDirectory(dir=root) as folder:
+        tmp = Path(folder) / "config.yaml"
+        with tmp.open("x", encoding="utf-8") as stream:
+            stream.write(updated)
+        tmp.replace(path)
+    return True
 
 
 def maybe_launch_wizard(root):
     cfg_path = safe_path(root / "config.yaml", missing=True)
-    if cfg_path.exists():
+    if cfg_path.exists() and not setup_tools.is_empty_template(root, cfg_path):
         return False
     choice = ctypes.windll.user32.MessageBoxW(
         None,
-        "尚未检测到配置文件 config.yaml。\n是否立即打开配置向导完成首次设置？",
+        t("tray.wizard.prompt"),
         NAME,
         0x24,
     )
     if choice == 6:
         if getattr(sys, "frozen", False):
             cli = root / "OrcaDriveBridge-cli.exe"
-            cmd = [str(cli), "--init"] if cli.is_file() else [sys.executable, "--init"]
+            cmd = [str(cli), "--init", "--pause"] if cli.is_file() else [sys.executable, "--init", "--pause"]
         else:
             exe = Path(sys.executable)
             py = exe.with_name("python.exe") if exe.name.lower() == "pythonw.exe" else exe
-            cmd = [str(py if py.is_file() else exe), "-X", "utf8", str(root / "bridge.py"), "--init"]
+            cmd = [str(py if py.is_file() else exe), "-X", "utf8", str(root / "cli_entry.py"), "--init", "--pause"]
         subprocess.Popen(cmd, cwd=str(root), shell=False,
                          creationflags=subprocess.CREATE_NEW_CONSOLE)
     return True
@@ -180,36 +241,57 @@ class Tray:
         self.requested_exit = False
         self.paused = False
         self.failed = False
-        self.poll_issue = ""
+        self.poll_issue_key = ""
         self.pending_audit = False
-        self.waiting_text = ""
+        self.waiting_info = None
         self.quota_issue = False
-        self.mail_issue = ""
+        self.mail_issue_kind = ""
         self.mail_fail_count = 0
         self.mail_alerted = False
         self.refreshing = False
+        self.manual_quota_pending = False
         self.reporter = None
         self.worker = threading.Thread(target=self._run, name="bridge-poll")
 
+    def _waiting_text(self):
+        if not self.waiting_info:
+            return ""
+        count, tid, elapsed_sec, waits = self.waiting_info
+        elapsed = format_wait(elapsed_sec)
+        if count == 1:
+            suffix = t("tray.status.waiting_rounds", count=waits) if waits else ""
+            return t("tray.status.waiting_one", tid=tid, elapsed=elapsed, suffix=suffix)
+        return t("tray.status.waiting_many", count=count, elapsed=elapsed)
+
+    def _mail_issue_text(self):
+        if self.mail_issue_kind == "auth":
+            return t("tray.mail.auth_expired")
+        if self.mail_issue_kind == "fail":
+            return t("tray.mail.fail_count", count=self.mail_fail_count)
+        return ""
+
     def status(self):
         if self.stopping:
-            return "paused", "正在退出，等待当前操作结束"
+            return "paused", t("tray.status.stopping")
         if self.failed:
-            return "error", "后台异常，请重新加载配置或重启"
-        parts = ["已暂停轮询" if self.paused else "运行中"]
-        if self.poll_issue:
-            parts.append(self.poll_issue)
-        if self.mail_issue:
-            parts.append(self.mail_issue)
+            return "error", t("tray.status.failed")
+        parts = [t("tray.status.paused") if self.paused else t("tray.status.running")]
+        poll_text = t(self.poll_issue_key) if self.poll_issue_key else ""
+        mail_text = self._mail_issue_text()
+        if poll_text:
+            parts.append(poll_text)
+        if mail_text:
+            parts.append(mail_text)
         if self.quota_issue:
-            parts.append("额度刷新失败")
+            parts.append(t("tray.status.quota_failed"))
         if self.pending_audit:
-            parts.append("待审核")
-        if self.waiting_text:
-            parts.append(self.waiting_text)
+            parts.append(t("tray.status.pending"))
+        wait_text = self._waiting_text()
+        if wait_text:
+            parts.append(wait_text)
         if self.refreshing:
-            parts.append("正在刷新额度")
-        if self.poll_issue or self.quota_issue or self.mail_issue:
+            parts.append(t("tray.status.refreshing_quota"))
+        if poll_text or self.quota_issue or mail_text:
             color = "error"
         elif self.pending_audit:
             color = "pending"
@@ -227,7 +309,7 @@ class Tray:
                     self.icon.icon = self.images[color]
                 self.icon.title = (NAME + " · " + text)[:120]
             except Exception:
-                logging.warning("托盘状态显示失败")
+                logging.warning("tray_paint_failed")
 
     def toggle(self):
         with self.guard:
@@ -235,44 +317,70 @@ class Tray:
                 return
             self.paused = not self.paused
             self.interrupt.set()
-            logging.info("暂停轮询" if self.paused else "恢复轮询")
+            logging.info("polling_paused" if self.paused else "polling_resumed")
             self._paint()
+
+    def switch_language(self):
+        new_lang = "zh-CN" if i18n.get_language() == "en" else "en"
+        i18n.set_language(new_lang)
+        saved = False
+        try:
+            saved = persist_language(self.root, new_lang)
+        except Exception:
+            logging.warning("persist_language_failed")
+        with self.guard:
+            self._paint()
+            if self.icon is not None and hasattr(self.icon, "update_menu"):
+                try:
+                    self.icon.update_menu()
+                except Exception:
+                    logging.warning("tray_menu_update_failed")
+        self.alert(t("tray.alert.lang_switched") if saved else t("tray.alert.lang_save_warn"))
 
     def refresh(self):
         with self.guard:
             if self.stopping or self.failed or self.refreshing:
                 return
             self.refreshing = True
+            self.manual_quota_pending = True
             if self.reporter is not None:
                 self.reporter.wake.set()
             self._paint()
 
     def quota_result(self, ok):
+        notify_unsupported = False
         with self.guard:
             self.refreshing = False
-            self.quota_issue = not ok
+            was_manual = self.manual_quota_pending
+            self.manual_quota_pending = False
+            if ok == "unsupported":
+                self.quota_issue = False
+                notify_unsupported = was_manual
+            else:
+                self.quota_issue = not ok
             self._paint()
+        if notify_unsupported:
+            self.alert(t("tray.quota.unsupported_alert"))
 
     def mail_result(self, ok, code=""):
         alert_msg = ""
         with self.guard:
             if ok:
                 self.mail_fail_count = 0
-                self.mail_issue = ""
+                self.mail_issue_kind = ""
                 self.mail_alerted = False
             else:
                 self.mail_fail_count += 1
                 if code in AUTH_MAIL_CODES:
-                    self.mail_issue = "Gmail授权失效，请重新授权"
+                    self.mail_issue_kind = "auth"
                     if not self.mail_alerted:
                         self.mail_alerted = True
-                        alert_msg = (f"邮件授权已失效（{code}，外部测试模式刷新令牌 7 天必过期），"
-                                     f"请运行 {cli_cmd()} --auth-gmail 重新授权。")
+                        alert_msg = t("tray.mail.auth_alert", code=code, cmd=cli_cmd())
                 elif self.mail_fail_count >= 2:
-                    self.mail_issue = f"邮件连续失败({self.mail_fail_count}次)"
+                    self.mail_issue_kind = "fail"
                     if not self.mail_alerted:
                         self.mail_alerted = True
-                        alert_msg = "邮件通知连续发送失败，请检查代理、配置或重新授权 Gmail。"
+                        alert_msg = t("tray.mail.fail_alert")
             self._paint()
         if alert_msg:
             self.alert(alert_msg)
@@ -286,8 +394,8 @@ class Tray:
             else:
                 os.startfile(str(path))
         except Exception:
-            logging.warning("打开文件或目录失败")
-            self.alert("打开失败，请检查文件及其访问权限")
+            logging.warning("open_path_failed")
+            self.alert(t("tray.alert.open_failed"))
 
     def exit(self):
         self.requested_exit = True
@@ -300,18 +408,18 @@ class Tray:
                 try:
                     self.dialog_process.terminate()
                 except OSError:
-                    logging.warning("审核窗口已关闭或无法终止")
+                    logging.warning("dialog_terminate_failed")
             if self.reporter is not None:
                 self.reporter.stop.set()
                 self.reporter.wake.set()
             self.interrupt.set()
             self._paint()
 
-    def _issue(self, text):
+    def _issue(self, key):
         with self.guard:
-            if self.poll_issue != text:
-                logging.info("轮询状态 %s", text or "正常")
-            self.poll_issue = text
+            if self.poll_issue_key != key:
+                logging.info("poll_status=%s", key or "ok")
+            self.poll_issue_key = key
             self._paint()
 
     def request(self, action):
@@ -325,14 +433,15 @@ class Tray:
             if self.icon and hasattr(self.icon, "notify"):
                 self.icon.notify(message, NAME)
         except Exception:
-            logging.warning("托盘通知失败，继续轮询")
+            logging.warning("tray_notify_failed")
 
     def dialog(self, title, body, approve=None, close_label=None):
         # The private preview travels only through an anonymous pipe. Tcl runs on
         # the child main thread; a native abort cannot tear down our SQLite worker.
         args = ([sys.executable, "--internal-dialog"] if getattr(sys, "frozen", False)
                 else [sys.executable, "-I", "-B", str(self.root / "ui_dialog.py")])
-        payload = [title, body, approve] if close_label is None else [title, body, approve, close_label]
+        cancel_label = t("dialog.defer") if (approve or close_label) else t("dialog.ok")
+        payload = [title, body, approve, close_label, cancel_label]
         try:
             with self.guard:
                 if self.stopping:
@@ -344,8 +453,8 @@ class Tray:
             with child:
                 output, _ = child.communicate(json.dumps(payload).encode("ascii"))
             if child.returncode and not self.stopping:
-                logging.error("审核窗口异常退出 退出码=%d，操作暂缓", child.returncode)
-                self.alert("审核窗口异常，已暂缓。请重试或使用命令行。")
+                logging.error("dialog_abnormal_exit code=%d", child.returncode)
+                self.alert(t("tray.alert.dialog_error"))
             if close_label is not None:
                 if not self.stopping and child.returncode == 0:
                     if approve and output == b"APPROVED":
@@ -356,8 +465,8 @@ class Tray:
             return bool(approve and not self.stopping and child.returncode == 0
                         and output == b"APPROVED")
         except Exception:
-            logging.error("审核窗口启动或通信失败，操作暂缓")
-            self.alert("请检查 tkinter，或使用命令行审核。")
+            logging.error("dialog_launch_failed")
+            self.alert(t("tray.alert.tk_error"))
             return "defer" if close_label is not None else False
         finally:
             with self.guard:
@@ -368,18 +477,17 @@ class Tray:
         rejected = db.execute(
             "SELECT name,task_id,reason,at FROM rejected ORDER BY id DESC LIMIT 10").fetchall()
         if not jobs and not rejected:
-            self.dialog("查看异常任务", "没有待核实任务，也没有最近被拒收记录。")
+            self.dialog(t("tray.menu.reviews"), t("tray.dialog.no_exceptions"))
             return
         for tid, reason in jobs:
             if self.stopping:
                 return
             if not re.fullmatch(bridge.ID, tid):
                 continue
-            text = (review_summary(reason) + "\n\n请先核实 Orca 会话和云盘结果。"
-                    "关闭只更新本地记录，不会取消执行、重发或补传。")
-            if self.dialog(tid + " · 需核实", text, "关闭该任务"):
+            text = t("tray.dialog.review_body", summary=review_summary(reason))
+            if self.dialog(t("tray.dialog.review_title", tid=tid), text, t("dialog.close_task")):
                 bridge.close_job(self.root, db, tid, states=("review",))
-                logging.info("%s 已人工关闭", tid)
+                logging.info("%s closed_manually", tid)
         if rejected and not self.stopping:
             lines = []
             for row in rejected:
@@ -387,19 +495,70 @@ class Tray:
                 if not re.fullmatch(f"{bridge.ID}" + r"\.txt(?:\.txt)?", name):
                     continue
                 when = time.strftime("%m-%d %H:%M", time.localtime(row["at"])) if row["at"] else "-"
-                lines.append(f"- [{when}] {name}：{review_summary(row['reason'])}")
+                lines.append(f"- [{when}] {name}: {review_summary(row['reason'])}")
             if lines:
-                self.dialog("最近被拒收的任务文件",
-                            "以下收件文件未通过校验被拒收（显示最近记录）：\n\n" + "\n".join(lines))
+                self.dialog(t("tray.dialog.rejected_title"),
+                            t("tray.dialog.rejected_body", lines="\n".join(lines)))
+
+    def show_status(self, app, db):
+        if not app:
+            self.dialog(t("tray.dialog.status_title"), t("tray.dialog.status_not_loaded"))
+            return
+        counts = {s: 0 for s in ("pending", "waiting", "ready", "review")}
+        for state, total in db.execute(
+            "SELECT state, COUNT(*) FROM jobs WHERE state IN ('pending','waiting','ready','review') GROUP BY state"
+        ).fetchall():
+            counts[state] = total
+        _, summary_state = self.status()
+        agents_str = ", ".join(app.cfg["agents"].keys())
+        projects_str = ", ".join(app.cfg["projects"].keys())
+        quota_supported = bool(quota.supported_agents(app.cfg))
+        quota_str = (
+            f"enabled ({app.cfg.get('quota_report_interval_minutes', 15)}m)"
+            if app.cfg.get("quota_report_enabled") and quota_supported
+            else ("unsupported" if not quota_supported else "disabled")
+        )
+        mail_str = (
+            app.cfg.get("notify_email_mode", "gmail_api")
+            if app.cfg.get("notify_email_enabled")
+            else "disabled"
+        )
+        body = t(
+            "tray.dialog.status_body",
+            state=summary_state,
+            language=t("meta.name"),
+            auto_dispatch=app.cfg["auto_dispatch"],
+            auto_upload=app.cfg["auto_upload"],
+            agents=agents_str,
+            projects=projects_str,
+            pending=counts["pending"],
+            waiting=counts["waiting"],
+            ready=counts["ready"],
+            review=counts["review"],
+            quota=quota_str,
+            mail=mail_str,
+        )
+        self.dialog(t("tray.dialog.status_title"), body)
+
+    def show_sample(self, app):
+        if not app:
+            self.dialog(t("tray.dialog.sample_title"), t("tray.dialog.sample_no_config"))
+            return
+        target = next(iter(app.cfg["projects"].keys()), "demo")
+        agent = next(iter(app.cfg["agents"].keys()), "codex")
+        body = t("tray.dialog.sample_body", target=target, agent=agent)
+        self.dialog(t("tray.dialog.sample_title"), body)
 
     def action(self, action, app, db):
-        if action == "doctor":
-            import setup_tools
-            if self.dialog("运行环境体检", "将在配置中的 outbox 写入并保留一个测试文件，"
-                           "并检查网络、Git 和 Orca。不会派发任务。", "运行体检"):
+        if action == "status":
+            self.show_status(app, db)
+        elif action == "sample":
+            self.show_sample(app)
+        elif action == "doctor":
+            if self.dialog(t("tray.menu.doctor"), t("tray.dialog.doctor_body"), t("dialog.run_doctor")):
                 lines = []
                 setup_tools.doctor(self.root, lines.append)
-                self.dialog("体检结果", "\n".join(lines))
+                self.dialog(t("tray.dialog.doctor_result"), "\n".join(lines))
         elif action == "reviews":
             self.reviews(db)
         elif action == "reload":
@@ -407,15 +566,21 @@ class Tray:
             candidate = bridge.Bridge(self.root, db, bridge.config(self.root))
             with self.guard:
                 self.mail_fail_count = 0
-                self.mail_issue = ""
+                self.mail_issue_kind = ""
                 self.mail_alerted = False
-            logging.info("配置已重新加载")
+                if self.icon is not None and hasattr(self.icon, "update_menu"):
+                    try:
+                        self.icon.update_menu()
+                    except Exception:
+                        pass
+            logging.info("config_reloaded")
             return candidate
         elif action == "audit":
             if not app:
-                self.dialog("审核待确认任务", "请先修复配置并重新加载。")
-            elif not app.audit(lambda title, body: self.dialog(title, body, "批准", "作废关闭")):
-                self.dialog("审核待确认任务", "没有待确认任务。")
+                self.dialog(t("tray.menu.audit"), t("tray.dialog.audit_fix_config"))
+            elif not app.audit(lambda title, body: self.dialog(
+                    title, body, t("dialog.approve"), t("dialog.close_discard"))):
+                self.dialog(t("tray.menu.audit"), t("tray.dialog.audit_empty"))
         return None
 
     def task_status(self, app):
@@ -433,19 +598,13 @@ class Tray:
         if waiting:
             first = waiting[0]
             since = first["waiting_since"] or time.time()
-            elapsed = format_wait(time.time() - since)
-            waits = first["wait_count"] or 0
-            if len(waiting) == 1:
-                suffix = f",已等{waits}轮" if waits else ""
-                waiting_text = f"等待 {first['id']} ({elapsed}{suffix})"
-            else:
-                waiting_text = f"等待 {len(waiting)}单 ({elapsed})"
+            waiting_info = (len(waiting), first["id"], time.time() - since, first["wait_count"] or 0)
         else:
-            waiting_text = ""
+            waiting_info = None
         with self.guard:
             self.pending_audit = has_pending
-            self.waiting_text = waiting_text
-        self._issue("需人工核实" if "review" in states else "")
+            self.waiting_info = waiting_info
+        self._issue("tray.status.review_needed" if "review" in states else "")
 
     def _poll(self, app, db):
         interval = delay = app.cfg["poll_seconds"] if app else 60
@@ -475,13 +634,14 @@ class Tray:
                         candidate = self.action(action, app, db)
                         if candidate:
                             self._issue("")
-                            self.alert("已重新加载配置")
+                            self.alert(t("tray.alert.reloaded"))
                             return candidate
                         if app:
                             self.task_status(app)
                     except Exception as exc:
-                        logging.warning("托盘操作=%s 分类=%s", action, bridge.failure(exc))
-                        self.dialog("操作未完成", bridge.failure(exc) + "。请检查配置和运行日志。")
+                        logging.warning("tray_action=%s category=%s", action, bridge.failure_code(exc))
+                        self.dialog(t("tray.dialog.action_failed_title"),
+                                    t("tray.dialog.action_failed_body", reason=bridge.failure(exc)))
                     continue
                 if paused or not app:
                     self.interrupt.wait()
@@ -496,8 +656,8 @@ class Tray:
                     self.task_status(app)
                     delay = interval
                 except Exception as exc:
-                    logging.error("托盘轮询失败 %s", bridge.failure(exc))
-                    self._issue("轮询异常，将重试")
+                    logging.error("tray_poll_failed category=%s", bridge.failure_code(exc))
+                    self._issue("tray.status.poll_error")
                     delay = min(delay * 2, 600)
                 next_poll = time.monotonic() + delay
 
@@ -508,12 +668,12 @@ class Tray:
                 try:
                     app = bridge.Bridge(self.root, db, bridge.config(self.root))
                 except Exception as exc:
-                    logging.error("托盘启动失败 分类=%s", bridge.failure(exc))
+                    logging.error("tray_startup_failed category=%s", bridge.failure_code(exc))
                     app = None
                 while not self.stopping:
                     app = self._poll(app, db)
         except Exception as exc:
-            logging.error("托盘后台异常 %s", str(exc) if isinstance(exc, Block) else type(exc).__name__)
+            logging.error("tray_worker_error %s", exc.code if isinstance(exc, Block) else type(exc).__name__)
             with self.guard:
                 self.failed = True
                 self._paint()
@@ -530,13 +690,13 @@ class Tray:
             icon.visible = True
             self.worker.start()
         except Exception:
-            logging.error("显示托盘图标或启动后台线程失败")
+            logging.error("tray_ready_failed")
             icon.stop()
 
     def run(self):
         import pystray
         self.icon = pystray.Icon("orca_drive_bridge", self.images["running"],
-                                 NAME + " · 正在启动", menu(pystray, self))
+                                 NAME + " · " + t("tray.status.starting"), menu(pystray, self))
         try:
             self.icon.run(setup=self.ready)
         finally:
@@ -549,6 +709,7 @@ class Tray:
 
 def main(root=bridge.ROOT):
     try:
+        i18n.set_language(i18n.detect_language(root))
         (root / "logs").mkdir(exist_ok=True)
         log = safe_path(root / "logs/bridge.log", missing=True)
         logging.basicConfig(filename=log, encoding="utf-8", level=logging.INFO,
@@ -558,24 +719,24 @@ def main(root=bridge.ROOT):
             if maybe_launch_wizard(root):
                 return 0
             inherit_proxy(root)
-            logging.info("托盘版启动")
+            logging.info("tray_started")
             while True:
                 ui = Tray(root)
                 try:
                     ui.run()
                     if ui.requested_exit:
                         break
-                    logging.error("托盘消息循环意外结束，正在恢复")
+                    logging.error("tray_loop_ended_unexpectedly")
                 except Exception:
-                    logging.error("托盘 UI 异常，正在恢复")
+                    logging.error("tray_ui_error_recovering")
                 time.sleep(2)
-            logging.info("托盘版已停止")
+            logging.info("tray_stopped")
         return 0
     except Exception as exc:
         reason = str(exc) if isinstance(exc, Block) else type(exc).__name__
-        logging.error("托盘版未能启动 %s", reason)
+        logging.error("tray_failed_to_start %s", exc.code if isinstance(exc, Block) else reason)
         ctypes.windll.user32.MessageBoxW(
-            None, reason + "\n请查看 logs\\bridge.log。", NAME, 0x30)
+            None, t("tray.startup_error_hint", reason=reason), NAME, 0x30)
         return 1
 
 

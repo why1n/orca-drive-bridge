@@ -64,7 +64,7 @@ def message(address, state, tid="", target="", agent=""):
         return msg
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,47}", target or ""):
         target = "-"
-    if agent not in ("codex", "antigravity"):
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,47}", agent or ""):
         agent = "-"
     detail = f"Outbox: {tid}.result.txt" if state == "DONE" else "Code: REVIEW"
     msg["Subject"] = f"[OrcaBridge] {state} {tid}"

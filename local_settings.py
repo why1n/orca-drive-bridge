@@ -7,7 +7,9 @@ from pathlib import Path
 
 import yaml
 
-from policy import Block, plain, require, safe_path, small
+from i18n import t
+from policy import Block, plain, require_code, safe_path, small
+
 
 def app_root():
     return Path(sys.executable if getattr(sys, "frozen", False) else __file__).absolute().parent
@@ -49,10 +51,10 @@ def inherit_proxy(root):
 
 
 def executable(value, cfg=None):
-    require(isinstance(value, str) and value, "请填写工具路径")
+    require_code(isinstance(value, str) and value, "TOOL_PATH_REQUIRED")
     path = Path(os.path.expandvars(value))
     if not path.is_absolute():
-        require(path.name == value and value.lower().endswith(".exe"), "请填绝对路径或 exe 名称")
+        require_code(path.name == value and value.lower().endswith(".exe"), "TOOL_PATH_FORMAT")
         # No implicit search in the current project directory.
         for folder in os.get_exec_path():
             directory = Path(folder.strip('"'))
@@ -60,13 +62,13 @@ def executable(value, cfg=None):
                 path = directory / path
                 break
     plain(str(path), cfg)
-    require(path.is_absolute() and not str(path).startswith("\\\\")
-            and ".." not in path.parts and ":" not in str(path)[len(path.anchor):]
-            and all(p == p.rstrip(" .") for p in path.parts[1:]), "非法路径")
+    require_code(path.is_absolute() and not str(path).startswith("\\\\")
+                 and ".." not in path.parts and ":" not in str(path)[len(path.anchor):]
+                 and all(p == p.rstrip(" .") for p in path.parts[1:]), "INVALID_PATH")
     try:
         resolved = path.resolve(strict=True)
     except OSError:
-        raise Block("路径不存在") from None
+        raise Block(t("err.PATH_NOT_FOUND"), code="PATH_NOT_FOUND") from None
     return safe_path(resolved, cfg=cfg)
 
 
@@ -75,7 +77,7 @@ def setup():
     src = safe_path(ROOT / "config.yaml", missing=True)
     cfg = yaml.safe_load(small(src if src.exists() else ROOT / "config.example.yaml"))
     remote = cfg["remote"]
-    require(re.fullmatch(r"[A-Za-z][\w-]*", remote), "remote 名称无效")
+    require_code(re.fullmatch(r"[A-Za-z][\w-]*", remote), "REMOTE_INVALID")
     exe = executable(cfg["rclone"], cfg)
     conf = Path(os.environ["APPDATA"]) / "rclone" / "rclone.conf"
     print(f"Create remote {remote} (type drive). Save, then quit with q.")

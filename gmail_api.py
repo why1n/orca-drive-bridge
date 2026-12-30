@@ -17,6 +17,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from i18n import t
 from local_settings import cli_cmd
 from policy import Block, safe_path, small
 
@@ -120,7 +121,7 @@ class _Callback(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
-        self.wfile.write("请回到 Orca Drive Bridge 命令行查看授权结果，可关闭本页。".encode())
+        self.wfile.write(t("gmail.callback_page").encode("utf-8"))
 
 
 def _consent(cid, verifier):
@@ -163,7 +164,7 @@ def authorize(root, cfg):
         data.mkdir(exist_ok=True)
         safe_path(data, directory=True)
         source, credentials = client(root, cfg["remote"])
-        print(f"客户端来源 {source}。请在浏览器选择发信账号，仅授权 Gmail 发信。", flush=True)
+        print(t("gmail.auth_start", source=source), flush=True)
         verifier = secrets.token_urlsafe(64)
         code, redirect = _consent(credentials["client_id"], verifier)
         reply = _token(credentials, grant_type="authorization_code", code=code,
@@ -172,14 +173,14 @@ def authorize(root, cfg):
         if not isinstance(refresh, str) or not refresh.strip():
             raise GmailError("REFRESH_MISSING")
         _save(data / "gmail_token.json", credentials["client_id"], refresh)
-        print(f"Gmail 授权成功。可运行 {cli_cmd()} --test-notify。")
+        print(t("gmail.auth_success", cmd=cli_cmd()))
         return True
     except GmailError as exc:
         if str(exc) == "CLIENT_REQUIRED":
-            print("请将 Google 桌面应用 OAuth 客户端 JSON 放到 data/gmail_client.json 后重试。")
-        print("Gmail 授权失败", str(exc))
+            print(t("gmail.client_missing"))
+        print(t("gmail.auth_failed_code", code=str(exc)))
     except Exception:
-        print("Gmail 授权失败，请检查客户端文件、代理及本机回调。")
+        print(t("gmail.auth_failed_generic"))
     return False
 
 

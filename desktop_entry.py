@@ -8,6 +8,11 @@ def console():
         kernel = ctypes.windll.kernel32
         if not kernel.GetConsoleWindow() and not kernel.AttachConsole(-1):
             kernel.AllocConsole()
+        try:
+            kernel.SetConsoleOutputCP(65001)
+            kernel.SetConsoleCP(65001)
+        except Exception:
+            pass
         if sys.stdin is None:
             sys.stdin = open("CONIN$", "r", encoding="utf-8")
         if sys.stdout is None:
@@ -29,12 +34,15 @@ def main():
         return tray_bridge.main()
     console()
     import bridge
+    import i18n
+    from i18n import t
+    i18n.set_language(i18n.detect_language(bridge.ROOT))
     try:
         return bridge.main()
     except KeyboardInterrupt:
         return 130
     except Exception as exc:
-        print("启动或执行失败", bridge.failure(exc))
+        print(t("common.startup_failed"), bridge.failure(exc))
         return 1
 
 

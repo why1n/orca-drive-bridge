@@ -9,8 +9,16 @@ import yaml
 
 import adapters
 import bridge
+import i18n
 import quota
 from policy import Block, digest, parse, result_bytes, safe_path
+
+
+@pytest.fixture(autouse=True)
+def _reset_language():
+    i18n.set_language("en")
+    yield
+    i18n.set_language("en")
 
 SAMPLE_EMAIL = "sample" + "@" + "example.invalid"
 T = "T-00000001"
@@ -212,7 +220,7 @@ def test_change_after_archive(f):
     f.mod += 1
     f.data = ticket("另一任务")
     f.cycle()
-    assert f.actions.count("send") == 1 and "冲突" in f.notes[-1]
+    assert f.actions.count("send") == 1 and "conflict" in f.notes[-1].lower()
 
 
 def test_duplicate_name(f):
@@ -285,7 +293,7 @@ def test_manual_both(f, monkeypatch):
     f.cfg.update(auto_dispatch=False, auto_upload=False)
     f.cycle()
     assert not f.actions and f.state == "pending"
-    monkeypatch.setattr(bridge, "confirm", lambda label, body: "派发" in label)
+    monkeypatch.setattr(bridge, "confirm", lambda label, body: "dispatch" in label.lower())
     f.cycle()
     assert f.state == "ready" and not f.out
     f.restart()
@@ -590,7 +598,7 @@ def test_quota_upload_boundary(f, secret):
     with pytest.raises(Block) as err:
         f.app.drive.upload_quota(f.root, data)
     if secret.startswith((b"Bearer", b"API", b"-----")):
-        assert "密钥" in str(err.value)
+        assert err.value.code == "SUSPECTED_SECRET"
     assert len(f.calls) == before
 
 
@@ -659,7 +667,7 @@ def test_quota_failure_is_private_and_does_not_block(f, monkeypatch, caplog, fai
     f.restart()
     f.cycle()
     assert f.state == "archived" and f.actions.count("upload") == 1
-    assert "额度刷新失败" in caplog.text
+    assert "quota_refresh_failed" in caplog.text
     assert not any(word in caplog.text for word in ("private", "Bearer", "Traceback", "raw-token"))
 
 
@@ -841,7 +849,7 @@ def test_phone_envelope_and_double_suffix(f):
 def test_doc_alias_conflict(f, monkeypatch):
     monkeypatch.setattr(f.app.drive, "listing", lambda side: [{"Name": NAME}, {"Name": NAME + ".txt"}])
     f.cycle()
-    assert not f.actions and not f.state and "同名冲突" in f.notes
+    assert not f.actions and not f.state and any("duplicate" in n.lower() for n in f.notes)
 
 
 @pytest.mark.parametrize("stage", ["pending", "ready"])
@@ -1306,8 +1314,10 @@ def test_setup_model_choices_and_new_config(f, monkeypatch):
     (f.root / "config.example.yaml").write_bytes((bridge.ROOT / "config.example.yaml").read_bytes())
     (f.root / "git.exe").touch()
     monkeypatch.setattr(setup, "detect", lambda name: f.root / (name + ".exe"))
-    answers = iter(["", "", "", "1", "2", "1", "", str(f.project), "", "", "2",
-                    "https://drive.google.com/drive/folders/sampleInbox", "sampleOutbox"])
+    # Language=1 (en), git/rclone/orca="", agent=2 (codex), model=2 (second), effort=1 (high),
+    # add another="n", alias="", project path, remote="", folders=2 (manual), inbox, outbox, launch_tray="n"
+    answers = iter(["1", "", "", "", "2", "2", "1", "n", "", str(f.project), "", "2",
+                    "https://drive.google.com/drive/folders/sampleInbox", "sampleOutbox", "n"])
     monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
     monkeypatch.setattr(setup, "check_network", lambda proxy: None)
     monkeypatch.setattr(setup, "proxy_address", lambda: "")
@@ -1328,6 +1338,7 @@ def test_setup_model_choices_and_new_config(f, monkeypatch):
     monkeypatch.setattr(setup, "run", orca)
     setup.initialize(f.root)
     cfg = bridge.config(f.root)
+    assert cfg["language"] == "en"
     assert cfg["agents"] == {"codex": {"model": "second", "effort": "high"}}
     assert cfg["inbox_id"] == "sampleInbox" and cfg["outbox_id"] == "sampleOutbox"
     assert not cfg["auto_dispatch"] and not cfg["auto_upload"]
@@ -1339,15 +1350,23 @@ def test_setup_proxy_generated_and_preserved(tmp_path, monkeypatch):
     seen = []
     for key in ("HTTP_PROXY", "HTTPS_PROXY"):
         monkeypatch.setenv(key, "")
-    monkeypatch.setattr(setup, "check_network", seen.append)
+
+    def fake_check(proxy):
+        seen.append(proxy)
+        if not proxy:
+            raise OSError("direct blocked")
+
+    monkeypatch.setattr(setup, "check_network", fake_check)
     monkeypatch.setattr("builtins.input", lambda prompt: "http://127.0.0.1:8000")
     setup.setup_proxy(tmp_path)
     path = tmp_path / "local_env.bat"
     assert path.read_text().count("http://127.0.0.1:8000") == 2
     with path.open("a") as stream:
         stream.write("rem preserve")
+    # Second run keeps existing local_env.bat unchanged (using proxy from env).
+    monkeypatch.setattr(setup, "proxy_address", lambda: "http://127.0.0.1:8000")
     setup.setup_proxy(tmp_path)
-    assert path.read_text().endswith("rem preserve") and len(seen) == 2
+    assert path.read_text().endswith("rem preserve") and seen[-1] == "http://127.0.0.1:8000"
 
 
 def test_rclone_oauth_and_auto_folders(f, monkeypatch):
@@ -1415,7 +1434,7 @@ def test_doctor_missing_config_no_files(tmp_path, monkeypatch):
     monkeypatch.setattr(setup, "check_network", lambda p: None)
     results = []
     assert not setup.doctor(tmp_path, results.append)
-    assert any("配置" in line for line in results) and not list(tmp_path.iterdir())
+    assert any("config" in line.lower() for line in results) and not list(tmp_path.iterdir())
 
 
 def test_local_cli_error_redaction(monkeypatch, caplog):
@@ -1424,7 +1443,7 @@ def test_local_cli_error_redaction(monkeypatch, caplog):
     monkeypatch.setattr(subprocess, "run", failed)
     with pytest.raises(RuntimeError) as exc:
         adapters.run(["rclone.exe", "lsjson", "private"])
-    assert all(key in caplog.text for key in ("rclone", "lsjson", "退出码=3", "目录不存在"))
+    assert all(key in caplog.text for key in ("rclone", "lsjson", "exit=3", "DIR_NOT_FOUND"))
     assert "private" not in str(exc.value) + caplog.text
 
 
@@ -1473,12 +1492,12 @@ def test_tray_audit_dispatch_and_upload_are_separate(f):
 
     def decide(label, body):
         seen.append((label, body))
-        return "派发" in label
+        return "dispatch" in label.lower()
 
     assert f.app.audit(decide) == 1
     assert f.state == "waiting" and not f.out and len(seen) == 1
     assert "wait" not in f.actions and f.actions == ["launch", "send"]
-    assert f.data.decode() in seen[0][1] and "禁止联网" in seen[0][1]
+    assert f.data.decode() in seen[0][1] and "No network" in seen[0][1]
     f.cycle(1)
     assert f.state == "ready" and not f.out
     assert f.app.audit(lambda label, body: seen.append((label, body)) or True) == 1
@@ -1682,18 +1701,25 @@ def test_result_limit_configurable_and_truncates_with_marker(f):
     mid_text = "摘要内容测试。" * 1000
     assert len(mid_text.encode()) > 8192
     out_mid = result_bytes(T, mid_text, f.cfg)
-    assert "[已截断]".encode() not in out_mid and mid_text.encode() in out_mid
+    assert b"[Truncated]" not in out_mid and "[已截断]".encode() not in out_mid and mid_text.encode() in out_mid
 
-    # Exceeding custom max_result_bytes truncates and uploads cleanly instead of REVIEW.
+    # Exceeding custom max_result_bytes truncates with [Truncated] in English mode.
     f.cfg["max_result_bytes"] = 2048
-    f.answer = "这是一段较长的中文验收摘要内容，" * 200
+    f.answer = "Long English summary line for truncation testing. " * 100
     f.restart()
     f.cycle()
     assert f.state == "archived" and f.out is not None
     decoded = f.out.decode()
-    assert "[已截断]" in decoded
+    assert "[Truncated]" in decoded
     inner = decoded.partition("\n\n")[2].rpartition("\n\n")[0]
     assert len(inner.encode()) <= 2048
+
+    # Chinese mode truncates with [已截断], and BOTH markers are accepted by SOURCE.
+    zh_cfg = dict(f.cfg, language="zh-CN")
+    zh_out = result_bytes(T, "这是一段较长的中文验收摘要内容，" * 200, zh_cfg).decode()
+    assert "[已截断]" in zh_out
+    assert b"[Truncated]" in result_bytes(T, "Part 1\n[Truncated]", f.cfg)
+    assert "[已截断]".encode() in result_bytes(T, "部分内容\n[已截断]", zh_cfg)
 
 
 @pytest.mark.parametrize("text", [
@@ -1745,9 +1771,9 @@ def test_manual_upload_soft_source_override_and_hard_blocks(f):
     # Owner audit sees prominent warning banner and can approve upload.
     previews = []
     assert f.app.audit(lambda label, body: previews.append(body) or "approve") == 1
-    assert previews and "疑似代码/格式" in previews[0] and "print(1)" in previews[0]
+    assert previews and "Safety Notice" in previews[0] and "print(1)" in previews[0]
     assert f.state == "archived" and f.out is not None
-    assert "安全提示" not in f.out.decode()
+    assert "Safety Notice" not in f.out.decode()
 
     # Hard blocks (credentials/emails/paths) are NEVER soft-overridden even in manual upload mode.
     for hard in ("Bearer demo-token-123", SAMPLE_EMAIL, r"C:\Users\demo\secret.txt", "my api_key leaked"):
@@ -1765,20 +1791,22 @@ def test_project_network_and_temp_dir_boundaries(f):
 
     # Check all 4 combinations for prompt instructions and dispatch preview.
     cases = [
-        (False, False, "禁止接触任何层级的受保护目录、凭据、桥接目录或工作区外文件", "联网外发", "默认受限"),
-        (True, False, "禁止接触任何层级的受保护目录、凭据、桥接目录或工作区外文件", "允许按任务需要进行必要的联网", "允许联网"),
-        (False, True, "允许按任务需要使用系统临时目录", "联网外发", "允许临时目录"),
-        (True, True, "允许按任务需要使用系统临时目录", "允许按任务需要进行必要的联网", "允许联网 / 允许临时目录"),
+        (False, False, "files outside the workspace", "outbound network requests", "Restricted default"),
+        (True, False, "files outside the workspace", "read-only network lookups", "Enabled: Network access (Temp dir: disabled)"),
+        (False, True, "system temp directory", "outbound network requests", "Enabled: Temp dir access"),
+        (True, True, "system temp directory", "read-only network lookups", "Enabled: Network access + Temp dir access"),
     ]
-    task = parse(ticket("检查测试接口"), f.cfg)
+    task = parse(ticket("Check test API"), f.cfg)
     for allow_net, allow_tmp, scope_expect, net_expect, banner_expect in cases:
         f.cfg["projects"]["demo"]["allow_network"] = allow_net
         f.cfg["projects"]["demo"]["allow_temp_dir"] = allow_tmp
         prompt = adapters.build_instructions(T, task, f.cfg)
         assert scope_expect in prompt and net_expect in prompt
+        assert "same language as the task" in prompt
+        assert "简短中文" not in prompt
         if allow_net:
-            assert "严禁外发任何本地源码、配置或敏感凭据" in prompt
-        preview = bridge.dispatch_preview("测试任务", f.cfg["projects"]["demo"])
+            assert "never exfiltrate" in prompt
+        preview = bridge.dispatch_preview("Test task", f.cfg["projects"]["demo"])
         assert banner_expect in preview
 
 
@@ -1794,8 +1822,8 @@ def test_setup_replaces_empty_template_but_preserves_user_config(f, monkeypatch)
     # Running --init replaces the empty template cleanly.
     (f.root / "git.exe").touch()
     monkeypatch.setattr(setup, "detect", lambda name: f.root / (name + ".exe"))
-    answers = iter(["", "", "", "1", "1", "1", "", str(f.project), "", "", "2",
-                    "sampleInbox", "sampleOutbox"])
+    answers = iter(["1", "", "", "", "1", "1", "1", "", str(f.project), "", "2",
+                    "sampleInbox", "sampleOutbox", "n"])
     monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
     monkeypatch.setattr(setup, "check_network", lambda proxy: None)
     monkeypatch.setattr(setup, "proxy_address", lambda: "")
@@ -1860,14 +1888,22 @@ def test_frozen_command_hints_and_init_readme_warnings(f, monkeypatch, capsys):
     monkeypatch.setattr(setup, "remote_command", lambda *a, **kw: b"")
     setup.authorize(f.cfg)
     auth_out = capsys.readouterr().out
-    assert "小号" in auth_out and "7 天" in auth_out and "client_id" in auth_out
+    assert "dedicated Google account" in auth_out and "7 days" in auth_out and "client_id" in auth_out and "OPTIONAL" in auth_out
 
-    # README covers all required points.
-    readme = (bridge.ROOT / "README.md").read_text(encoding="utf8")
-    assert "OrcaDriveBridge-cli.exe" in readme
-    assert "小号" in readme and "7 天" in readme and "client_id" in readme
-    assert "allow_network" in readme and "allow_temp_dir" in readme
-    assert "立即更新并上传额度快照" in readme
+    # Both English README.md and Chinese README.zh-CN.md cover all required points.
+    readme_en = (bridge.ROOT / "README.md").read_text(encoding="utf8")
+    assert "English | [简体中文](README.zh-CN.md)" in readme_en
+    assert "OrcaDriveBridge-cli.exe" in readme_en
+    assert "winget install --id Git.Git" in readme_en and "winget install --id Rclone.Rclone" in readme_en
+    assert "No Python Required" in readme_en
+    assert "Test users" in readme_en and "7 days" in readme_en and "client_id" in readme_en
+    assert "allow_network" in readme_en and "allow_temp_dir" in readme_en
+
+    readme_zh = (bridge.ROOT / "README.zh-CN.md").read_text(encoding="utf8")
+    assert "[English](README.md) | 简体中文" in readme_zh
+    assert "OrcaDriveBridge-cli.exe" in readme_zh
+    assert "测试用户" in readme_zh and "7 天" in readme_zh and "client_id" in readme_zh
+    assert "立即更新并上传额度快照" in readme_zh
 
     # Frozen gmail authorize prints frozen CLI command.
     api_mod, data, client = gmail_fixture(f)
@@ -1876,3 +1912,221 @@ def test_frozen_command_hints_and_init_readme_warnings(f, monkeypatch, capsys):
     assert api_mod.authorize(f.root, f.cfg)
     gmail_out = capsys.readouterr().out
     assert "OrcaDriveBridge-cli.exe --test-notify" in gmail_out and ".bat" not in gmail_out
+
+
+# --- v0.4.0 Tests: Arbitrary Orca Agents, English Policy, Bilingual i18n, Wizard UX ---
+
+
+def test_third_virtual_agent_end_to_end_optional_model_effort_and_quota_skip(f, monkeypatch):
+    import notify
+    import setup_tools as setup
+
+    # Agent 1: slash & colon model, NO effort. Agent 2: empty profile {} (agent default).
+    f.cfg["agents"] = {
+        "claude_code": {"model": "anthropic/claude-sonnet:latest"},
+        "custom-agent": {},
+    }
+    f.data = ticket("Summarize README in English.").replace(b'"codex"', b'"claude_code"')
+    f.answer = "Summary: Checked README.\nChanges: None."
+    f.restart()
+    f.cycle()
+    assert f.state == "archived" and f.out is not None
+    launch_args = next(a for a in f.calls if a[2] == "launch")
+    assert launch_args[launch_args.index("--agent") + 1] == "claude_code"
+    assert launch_args[launch_args.index("--model") + 1] == "anthropic/claude-sonnet:latest"
+    assert "--effort" not in launch_args
+
+    # Empty profile {} passes neither --model nor --effort.
+    t2 = "T-00000002"
+    f.calls.clear()
+    f.actions.clear()
+    f.out = None
+    f.in_name = t2 + ".txt"
+    f.data = f'---\nid: "{t2}"\ntarget: "demo"\nagent: "custom-agent"\n---\nCheck docs.\nEND {t2}\n'.encode()
+    f.mod += 1
+    def adapt_read(action, obj):
+        if action == "read":
+            obj["entries"][0]["text"] = "Bridge task " + t2
+            obj["entries"][-1]["text"] = t2 + "\nSummary: Checked docs."
+    f.change = adapt_read
+    orig_run = f.run
+    def run_t2(args, **kw):
+        if Path(args[0]).stem == "rclone" and args[1] == "copyto" and args[3] == f"gdrive:{t2}.result.txt":
+            f.actions.append("upload")
+            f.out = Path(args[2]).read_bytes()
+            return subprocess.CompletedProcess(args, 0, b"", b"")
+        if Path(args[0]).stem == "rclone" and args[1] == "lsjson" and args[args.index("--drive-root-folder-id") + 1] == "sampleInbox":
+            return subprocess.CompletedProcess(args, 0, json.dumps([dict(
+                Name=f.in_name, ID="file02", ModTime=str(f.mod), Size=-1, MimeType="text/plain")]).encode(), b"")
+        if Path(args[0]).stem == "rclone" and args[1] == "lsjson" and args[args.index("--drive-root-folder-id") + 1] == "sampleOutbox":
+            return subprocess.CompletedProcess(args, 0, json.dumps([] if f.out is None else [{"Name": f"{t2}.result.txt"}]).encode(), b"")
+        if Path(args[0]).stem == "rclone" and args[1] == "cat" and args[2] == f"gdrive:{t2}.result.txt":
+            return subprocess.CompletedProcess(args, 0, f.out, b"")
+        return orig_run(args, **kw)
+    monkeypatch.setattr(subprocess, "run", run_t2)
+    f.cycle(2)
+    launch2 = next(a for a in f.calls if a[2] == "launch")
+    assert launch2[launch2.index("--agent") + 1] == "custom-agent"
+    assert "--model" not in launch2 and "--effort" not in launch2
+
+    # notify.message preserves arbitrary valid agent IDs.
+    msg = notify.message(SAMPLE_EMAIL, "DONE", T, "demo", "claude_code")
+    assert "Agent: claude_code\n" in msg.get_content()
+
+    # quota.collect / quota.report gracefully skip when neither Codex nor Antigravity is enabled.
+    assert quota.collect(f.cfg) is None
+    assert quota.report(f.root, f.app.drive) == "unsupported"
+    assert f.app.reporter.supported is False and f.app.reporter.enabled is False
+
+    # CLI --report-quota exits 0 with friendly unsupported message.
+    monkeypatch.setattr(bridge, "ROOT", f.root)
+    monkeypatch.setattr(bridge, "locked", lambda root: bridge.nullcontext())
+    monkeypatch.setattr(bridge, "config", lambda root: f.cfg)
+    monkeypatch.setattr(bridge, "Drive", lambda cfg: f.app.drive)
+    monkeypatch.setattr(bridge.sys, "argv", ["bridge.py", "--report-quota"])
+    assert bridge.main() == 0
+
+    # setup_tools.installed / models / check_orca support arbitrary agents & slash/colon models without effort.
+    def fake_orca_cli(args, **kw):
+        if args[-1] == "--help":
+            action = args[2]
+            if action == "launch":
+                # Note: intentionally omit --effort from help to verify check_orca only checks used flags!
+                return b"Usage: --worktree --surface --agent --model --json --environment"
+            return b"--text --timeout --limit --json --environment"
+        if args[2] == "installed":
+            return json.dumps({"ok": True, "result": {"agents": [
+                {"id": "claude_code"}, {"id": "custom-agent"}, {"id": "-invalid"}]}}).encode()
+        if args[2] == "models":
+            return json.dumps({"ok": True, "result": {"agent": "claude_code", "models": [
+                {"id": "anthropic/claude-sonnet:latest"},
+                {"id": "-bad-leading-dash"},
+                {"id": "bad with space"},
+            ]}}).encode()
+        raise AssertionError(f"Unexpected call {args}")
+
+    monkeypatch.setattr(setup, "run", fake_orca_cli)
+    assert setup.installed(str(f.root / "orca.exe")) == ["claude_code", "custom-agent"]
+    assert setup.models(str(f.root / "orca.exe"), "claude_code") == {"anthropic/claude-sonnet:latest": []}
+    setup.check_orca(f.cfg)  # Should pass without requiring --effort!
+
+
+@pytest.mark.parametrize("bad_agents", [
+    {"-bad": {}},
+    {"1bad": {}},
+    {"good": {"model": "-starts-with-dash"}},
+    {"good": {"model": "has space"}},
+    {"good": {"effort": "extreme"}},
+])
+def test_agent_and_model_validation_rejects_unsafe_values(f, bad_agents):
+    cfg = dict(f.cfg, agents=bad_agents)
+    with pytest.raises(Block):
+        bridge.validate_config(cfg, f.root)
+
+
+@pytest.mark.parametrize("text", [
+    "Summary: Updated the bridge configuration loader.",
+    "Changes: Refactored the login function and Bridge class.",
+    "At startup, detect the configured language and check config.yaml.",
+    "Please explain token refresh behavior in Testing mode.",
+    "Fix password validation when the input is empty.",
+    "Implement graceful shutdown for the background worker.",
+    "Document how to install rclone on Windows using winget.",
+    "Run python -m pytest to verify all offline checks.",
+    "Review the bash script notes in the README.",
+    "No app password is required when using Gmail API mode.",
+    "Summary: All 350 tests passed.\nChanges: Relaxed English false positives.\nNotes: No app password needed.",
+])
+def test_english_prose_not_falsely_blocked(f, text):
+    assert parse(ticket(text), f.cfg)["body"] == text
+    assert text.encode() in result_bytes(T, text, f.cfg)
+
+
+@pytest.mark.parametrize("dangerous", [
+    "bash -c whoami",
+    "sh deploy.sh",
+    "shutdown /s /t 0",
+    "rclone copy gdrive:inbox local",
+    "python -c print(1)",
+    "password: MySecret123",
+    "password=secret123",
+    "password Abc12345",
+    "token my_secret_99",
+    "Bearer live_token_abc",
+    "git push origin main",
+    "rm -rf dist",
+])
+def test_high_risk_commands_and_secrets_still_blocked(f, dangerous):
+    with pytest.raises(Block):
+        parse(ticket(dangerous), f.cfg)
+
+
+def test_language_config_and_bilingual_wizard_uses_internal_keys(f, monkeypatch):
+    import setup_tools as setup
+    # Accept en, zh, zh-CN; reject unsupported language.
+    for raw, expected in (("en", "en"), ("zh", "zh-CN"), ("zh-CN", "zh-CN")):
+        cfg = dict(f.cfg, language=raw)
+        assert bridge.validate_config(cfg, f.root)["language"] == expected
+    with pytest.raises(Block):
+        bridge.validate_config(dict(f.cfg, language="fr"), f.root)
+
+    # Wizard in zh-CN with auto-create folders (option 1) works via internal key, NOT translated string!
+    (f.root / "config.example.yaml").write_bytes((bridge.ROOT / "config.example.yaml").read_bytes())
+    (f.root / "git.exe").touch()
+    monkeypatch.setattr(setup, "detect", lambda name: f.root / (name + ".exe"))
+    created_called = []
+    monkeypatch.setattr(setup, "create_folders", lambda cfg: created_called.append(1) or ("autoInbox001", "autoOutbox001"))
+    monkeypatch.setattr(setup, "check_network", lambda proxy: None)
+    monkeypatch.setattr(setup, "proxy_address", lambda: "")
+    launched = []
+    monkeypatch.setattr(setup, "launch_tray", lambda root: launched.append(root))
+
+    def orca(args, **kw):
+        if args[1] == "listremotes":
+            return b"gdrive: drive\n"
+        if args[2] == "installed":
+            return json.dumps({"ok": True, "result": {"agents": [{"id": "third_agent"}]}}).encode()
+        return json.dumps({"ok": True, "result": {"agent": "third_agent", "models": [
+            {"id": "vendor/model-x:v1"}]}}).encode()
+
+    monkeypatch.setattr(setup, "run", orca)
+    # Language=2 (zh-CN), git/rclone/orca="", agent=1, model=1 (no effort!), alias="", path, remote="",
+    # folders=1 (auto!), launch_tray="y"
+    answers = iter(["2", "", "", "", "1", "1", "", str(f.project), "", "1", "y"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+    setup.initialize(f.root)
+    cfg = bridge.config(f.root)
+    assert cfg["language"] == "zh-CN"
+    assert cfg["agents"] == {"third_agent": {"model": "vendor/model-x:v1"}}
+    assert cfg["inbox_id"] == "autoInbox001" and cfg["outbox_id"] == "autoOutbox001"
+    assert created_called == [1] and launched == [f.root]
+
+
+def test_setup_direct_network_skips_proxy_and_retries_invalid_inputs(f, monkeypatch, capsys):
+    import setup_tools as setup
+    # Direct Google connection succeeds -> setup_proxy never prompts or writes local_env.bat.
+    monkeypatch.setattr(setup, "check_network", lambda proxy: None)
+    monkeypatch.setattr("builtins.input", lambda prompt: pytest.fail("Should not ask for proxy"))
+    setup.setup_proxy(f.root)
+    assert not (f.root / "local_env.bat").exists()
+    assert "Skipping HTTP proxy" in capsys.readouterr().out
+
+    # Tool prompt retries on invalid path instead of crashing.
+    monkeypatch.setattr(setup, "detect", lambda name: None)
+    tool_answers = iter(["", str(f.root / "nonexistent.exe"), str(f.root / "orca.exe")])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(tool_answers))
+    assert setup._prompt_tool("orca", f.cfg) == str(f.root / "orca.exe")
+
+
+def test_cli_entry_pauses_on_finish_and_error(monkeypatch, capsys):
+    import cli_entry
+    prompts = []
+    monkeypatch.setattr(cli_entry, "enable_utf8_console", lambda: None)
+    monkeypatch.setattr("builtins.input", lambda p="": prompts.append(p) or "")
+    monkeypatch.setattr(cli_entry.sys, "argv", ["OrcaDriveBridge-cli.exe", "--init", "--pause"])
+    monkeypatch.setattr(bridge, "main", lambda: 0)
+    assert cli_entry.main() == 0 and len(prompts) == 1
+
+    monkeypatch.setattr(bridge, "main", lambda: (_ for _ in ()).throw(Block("boom")))
+    assert cli_entry.main() == 1 and len(prompts) == 2
+    assert "boom" in capsys.readouterr().out

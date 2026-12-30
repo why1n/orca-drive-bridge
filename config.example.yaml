@@ -1,5 +1,7 @@
 # Copy to config.yaml and edit locally. Use absolute paths or exe names on PATH.
-# Optional absolute paths or exe names. Omit to auto-detect quota tools.
+# UI language: en (default) or zh-CN
+language: en
+# Optional absolute paths or exe names. Omit to auto-detect quota tools (Codex/AGY only).
 # codex: codex.exe
 # agy: agy.exe
 # git: git.exe
@@ -13,6 +15,7 @@ max_result_bytes: 65536
 auto_dispatch: false
 auto_upload: false
 blocked_names: ["RestrictedFolder", "DemoVault"]
+# Authorize any Orca-compatible agent ID. model and effort are optional.
 agents:
   codex: {model: gpt-6.3-astra, effort: medium}
   antigravity: {model: gemini-4-neon, effort: medium}
@@ -26,6 +29,7 @@ projects:
 quota_report_enabled: false
 quota_report_interval_minutes: 15
 
+# Optional email notifications (disabled by default)
 notify_email_enabled: false
 notify_email_mode: gmail_api
 notify_smtp_host: "smtp.gmail.com"

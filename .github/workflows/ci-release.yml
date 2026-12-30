@@ -47,7 +47,7 @@ jobs:
         shell: pwsh
         run: |
           $root = 'dist/OrcaDriveBridge'
-          foreach ($name in 'OrcaDriveBridge.exe','OrcaDriveBridge-cli.exe','config.example.yaml','local_env.example.bat','LICENSE','README.md','_internal') {
+          foreach ($name in 'OrcaDriveBridge.exe','OrcaDriveBridge-cli.exe','config.example.yaml','local_env.example.bat','LICENSE','README.md','README.zh-CN.md','_internal','_internal/locales/en.json','_internal/locales/zh-CN.json') {
             if (-not (Test-Path -LiteralPath "$root/$name")) { throw "Missing $name" }
           }
           $private = Get-ChildItem $root -Force -Recurse | Where-Object {

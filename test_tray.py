@@ -8,9 +8,17 @@ import pytest
 
 import adapters
 import bridge
+import i18n
 import quota
 import tray_bridge as tray
 from policy import Block
+
+
+@pytest.fixture(autouse=True)
+def _reset_language():
+    i18n.set_language("en")
+    yield
+    i18n.set_language("en")
 
 
 class Icon:
@@ -18,9 +26,13 @@ class Icon:
         self.icon = None
         self.title = ""
         self.stopped = threading.Event()
+        self.menu_updates = 0
 
     def stop(self):
         self.stopped.set()
+
+    def update_menu(self):
+        self.menu_updates += 1
 
 
 def test_proxy_only_reads_literal_assignments(tmp_path, monkeypatch):
@@ -56,15 +68,21 @@ def test_menu_and_colors(tmp_path):
     app.icon = Icon()
     menu = tray.menu(pystray, app)
     labels = [m.text for m in menu.items if m is not pystray.Menu.SEPARATOR]
-    assert labels == ["立即更新并上传额度快照", "暂停轮询", "审核待确认任务", "查看异常任务",
-                      "重新加载配置", "运行环境体检", "打开运行日志", "打开配置文件", "打开项目目录", "退出"]
+    assert labels == [
+        "View Status", "Review Pending Tasks", "View Exceptions & Rejections",
+        "Pause Polling", "Create Sample Task Template", "Run Environment Check", "Reload Config",
+        "Update & Upload Quota Snapshot", "Language: 简体中文",
+        "Open Log File", "Open Config File", "Open App Folder", "Exit",
+    ]
+    # Quota snapshot is placed after status/review/exceptions/controls.
+    assert labels.index("Update & Upload Quota Snapshot") > labels.index("Reload Config")
     assert len({image.tobytes() for image in app.images.values()}) == 4
     assert app.status()[0] == "running"
     app.toggle()
-    assert menu.items[1].text == "恢复轮询"
-    assert app.icon.icon is app.images["paused"] and "暂停" in app.icon.title
+    assert menu.items[4].text == "Resume Polling"
+    assert app.icon.icon is app.images["paused"] and "Paused" in app.icon.title
     app.quota_result(False)
-    assert app.icon.icon is app.images["error"] and "额度刷新失败" in app.icon.title
+    assert app.icon.icon is app.images["error"] and "Quota refresh failed" in app.icon.title
     app.quota_result(True)
     assert app.status()[0] == "paused"
     app.toggle()
@@ -127,13 +145,15 @@ def test_duplicate_launch_never_runs_ui(tmp_path, monkeypatch):
     with bridge.locked(tmp_path):
         assert tray.main(tmp_path) == 1
     ui.assert_not_called()
-    assert "已有实例" in alert.call_args.args[1]
+    assert "already running" in alert.call_args.args[1].lower()
 
 
 @pytest.fixture
 def offline(tmp_path, monkeypatch):
-    cfg = dict(auto_upload=True, auto_dispatch=True, poll_seconds=60,
-               quota_report_enabled=False, remote="demo", inbox_id="unused", outbox_id="unused")
+    cfg = dict(language="en", auto_upload=True, auto_dispatch=True, poll_seconds=60,
+               quota_report_enabled=False, remote="demo", inbox_id="unused", outbox_id="unused",
+               agents={"codex": {"model": "gpt-6.3-astra", "effort": "medium"}},
+               projects={"demo": {"path": str(tmp_path), "worktrees": {}}})
     monkeypatch.setattr(bridge, "config", lambda root: cfg)
     monkeypatch.setattr(bridge, "Drive", lambda cfg: object())
     monkeypatch.setattr(quota, "report", lambda *a: pytest.fail("unexpected quota call"))
@@ -181,10 +201,10 @@ def test_pause_resume_and_async_quota_when_timer_disabled(offline, monkeypatch):
 
 
 @pytest.mark.parametrize("state,expected,color", [
-    ("review", "需人工核实", "error"),
-    ("pending", "待审核", "pending"),
-    ("ready", "待审核", "pending"),
-    ("error", "轮询异常", "error"),
+    ("review", "Needs manual review", "error"),
+    ("pending", "Pending review", "pending"),
+    ("ready", "Pending review", "pending"),
+    ("error", "Poll error", "error"),
 ])
 def test_status_from_real_worker(offline, monkeypatch, state, expected, color, caplog):
     app, cfg = offline
@@ -223,7 +243,7 @@ def test_exit_waits_for_inflight_operation_and_holds_lock(offline, monkeypatch):
     try:
         assert started.wait(3)
         app.exit()
-        assert "退出" in app.icon.title and not app.icon.stopped.is_set()
+        assert "Exiting" in app.icon.title and not app.icon.stopped.is_set()
         with pytest.raises(Block):
             with bridge.locked(app.root):
                 pytest.fail("lock released too early")
@@ -242,10 +262,10 @@ def test_setup_failure_keeps_exit_available(offline, monkeypatch):
         painted.set()
 
     monkeypatch.setattr(app, "_paint", paint)
-    monkeypatch.setattr(bridge, "config", Mock(side_effect=Block("配置异常")))
+    monkeypatch.setattr(bridge, "config", Mock(side_effect=Block("Config invalid")))
     app.worker.start()
     assert painted.wait(3)
-    assert app.status()[0] == "error" and "重启" in app.icon.title
+    assert app.status()[0] == "error" and "restart" in app.icon.title.lower()
     app.refresh()
     assert not app.refreshing
     app.exit()
@@ -267,8 +287,8 @@ def test_review_window_keeps_old_errors_private_and_closes_one(offline, monkeypa
         monkeypatch.setattr(app, "dialog", decide)
         app.action("reviews", None, db)
         assert [r[0] for r in db.execute("SELECT state FROM jobs ORDER BY id")] == ["closed", "review"]
-        assert "private" not in str(seen) and "会话" in str(seen)
-        assert all(label == "关闭该任务" for _, _, label in seen)
+        assert "private" not in str(seen) and "session" in str(seen).lower()
+        assert all(label == "Close Task" for _, _, label in seen)
     finally:
         db.close()
 
@@ -280,7 +300,7 @@ def test_queued_audit_runs_on_worker_while_paused(offline, monkeypatch):
 
     def audit(self, ask):
         self.db.execute("SELECT 1")
-        assert not ask("测试任务", "仅供预览")
+        assert not ask("Test task", "Preview only")
         done.set()
         return 1
 
@@ -290,7 +310,7 @@ def test_queued_audit_runs_on_worker_while_paused(offline, monkeypatch):
     app.worker.start()
     app.request("audit")
     assert done.wait(4)
-    assert shown == [("测试任务", "仅供预览", "批准", "作废关闭")] and app.paused
+    assert shown == [("Test task", "Preview only", "Approve", "Close / Discard")] and app.paused
 
 
 def test_worker_reloads_and_keeps_good_config_on_error(offline, monkeypatch):
@@ -341,7 +361,7 @@ def test_hooks_redact_message_and_thread(offline, monkeypatch, caplog):
     error = RuntimeError(secret)
     sys.excepthook(RuntimeError, error, None)
     threading.excepthook(SimpleNamespace(exc_value=error, exc_traceback=None))
-    assert "主线程" in caplog.text and "后台线程" in caplog.text and secret not in caplog.text
+    assert "main_thread" in caplog.text and "worker_thread" in caplog.text and secret not in caplog.text
 
 
 @pytest.mark.parametrize("code,output,approved", [(0, b"APPROVED", True), (0, b"", False),
@@ -353,7 +373,7 @@ def test_isolated_dialog_requires_clean_approval(offline, monkeypatch, code, out
     proc.communicate.return_value = (output, b"")
     start = Mock(return_value=proc)
     monkeypatch.setattr(subprocess, "Popen", start)
-    assert app.dialog("demo", "private-preview", "批准") is approved
+    assert app.dialog("demo", "private-preview", "Approve") is approved
     assert "private-preview" not in str(start.call_args)
     assert b"private-preview" in proc.communicate.call_args.args[0]
     assert app.dialog_process is None and not app.stopping
@@ -365,7 +385,7 @@ def test_notification_and_menu_failure_are_contained(offline, caplog):
     app.alert("test")
     tray.guarded(Mock(side_effect=RuntimeError("sensitive detail")))()
     assert not app.stopping and "sensitive detail" not in caplog.text
-    assert "通知失败" in caplog.text and "菜单操作失败" in caplog.text
+    assert "tray_notify_failed" in caplog.text and "tray_menu_action_failed" in caplog.text
 
 
 @pytest.mark.parametrize("code,output,expected", [
@@ -380,7 +400,7 @@ def test_isolated_dialog_three_buttons(offline, monkeypatch, code, output, expec
     proc = MagicMock(returncode=code)
     proc.communicate.return_value = (output, b"")
     monkeypatch.setattr(subprocess, "Popen", Mock(return_value=proc))
-    assert app.dialog("demo", "preview", "批准", "作废关闭") == expected
+    assert app.dialog("demo", "preview", "Approve", "Close / Discard") == expected
 
 
 def test_reviews_shows_recent_rejected_files(offline, monkeypatch):
@@ -393,8 +413,8 @@ def test_reviews_shows_recent_rejected_files(offline, monkeypatch):
         monkeypatch.setattr(app, "dialog", lambda *args: shown.append(args) or False)
         app.action("reviews", None, db)
         assert len(shown) == 1
-        assert "最近被拒收" in shown[0][0]
-        assert "T-00000009.txt" in shown[0][1] and "受限指令" in shown[0][1]
+        assert "Rejected" in shown[0][0]
+        assert "T-00000009.txt" in shown[0][1] and "restricted command" in shown[0][1].lower()
     finally:
         db.close()
 
@@ -410,7 +430,7 @@ def test_waiting_duration_shown_with_green_icon(offline):
         app.task_status(fake_bridge)
         color, text = app.status()
         assert color == "running"
-        assert "T-00000008" in text and "3分钟" in text and "已等2轮" in text
+        assert "T-00000008" in text and "3m" in text and "2 polls" in text
     finally:
         db.close()
 
@@ -426,28 +446,35 @@ def test_tray_mail_failure_alerts_and_recovery(offline, monkeypatch):
 
     # Second consecutive error: turns red and alerts.
     app.mail_result(False, "DELIVERY_FAILED")
-    assert app.status()[0] == "error" and "邮件连续失败" in app.status()[1] and len(alerts) == 1
+    assert app.status()[0] == "error" and "Mail failed (2x)" in app.status()[1] and len(alerts) == 1
 
     # Recovery clears status and alert flag.
     app.mail_result(True, "")
-    assert app.status()[0] == "running" and "邮件" not in app.status()[1]
+    assert app.status()[0] == "running" and "Mail" not in app.status()[1]
 
     # TOKEN_HTTP_400 immediately turns red and alerts with 7-day / --auth-gmail hint.
     app.mail_result(False, "TOKEN_HTTP_400")
-    assert app.status()[0] == "error" and "Gmail授权失效" in app.status()[1]
+    assert app.status()[0] == "error" and "Gmail auth expired" in app.status()[1]
     assert len(alerts) == 2 and "TOKEN_HTTP_400" in alerts[-1] and "--auth-gmail" in alerts[-1]
 
 
-@pytest.mark.parametrize("choice,frozen,expected_launch", [
-    (6, True, True),
-    (6, False, True),
-    (7, True, False),
+@pytest.mark.parametrize("choice,frozen,expected_launch,blank_template", [
+    (6, True, True, False),
+    (6, False, True, False),
+    (6, True, True, True),
+    (7, True, False, False),
 ])
-def test_missing_config_prompts_wizard_instead_of_red_tray(tmp_path, monkeypatch, choice, frozen, expected_launch):
+def test_missing_or_blank_config_prompts_wizard_instead_of_red_tray(
+    tmp_path, monkeypatch, choice, frozen, expected_launch, blank_template
+):
     import sys
     monkeypatch.setattr(sys, "frozen", frozen, raising=False)
     if frozen:
         (tmp_path / "OrcaDriveBridge-cli.exe").touch()
+    if blank_template:
+        example = (bridge.ROOT / "config.example.yaml").read_bytes()
+        (tmp_path / "config.example.yaml").write_bytes(example)
+        (tmp_path / "config.yaml").write_bytes(example)
     box = Mock(return_value=choice)
     popen = Mock()
     monkeypatch.setattr(tray.ctypes.windll.user32, "MessageBoxW", box)
@@ -459,9 +486,77 @@ def test_missing_config_prompts_wizard_instead_of_red_tray(tmp_path, monkeypatch
     if expected_launch:
         popen.assert_called_once()
         cmd = popen.call_args.args[0]
-        assert "--init" in cmd
+        assert "--init" in cmd and "--pause" in cmd
         if frozen:
             assert cmd[0].endswith("OrcaDriveBridge-cli.exe")
         assert popen.call_args.kwargs["creationflags"] & subprocess.CREATE_NEW_CONSOLE
     else:
         popen.assert_not_called()
+
+
+def test_tray_quota_unsupported_does_not_turn_red(offline, monkeypatch):
+    app, _ = offline
+    alerts = []
+    monkeypatch.setattr(app, "alert", alerts.append)
+    # Background unsupported -> green, no alert.
+    app.quota_result("unsupported")
+    assert app.status()[0] == "running" and not app.quota_issue and not alerts
+    # Manual click unsupported -> green + friendly notice.
+    app.refresh()
+    app.quota_result("unsupported")
+    assert app.status()[0] == "running" and not app.quota_issue and len(alerts) == 1
+    assert "Codex" in alerts[0]
+
+
+def test_tray_language_switch_persists_and_updates_menu(tmp_path, monkeypatch):
+    import pystray
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text("# keep comment\nlanguage: en\nremote: gdrive\n", encoding="utf8")
+    app = tray.Tray(tmp_path)
+    app.icon = Icon()
+    alerts = []
+    monkeypatch.setattr(app, "alert", alerts.append)
+    menu = tray.menu(pystray, app)
+
+    assert menu.items[0].text == "View Status"
+    app.switch_language()
+    assert i18n.get_language() == "zh-CN"
+    assert menu.items[0].text == "查看状态"
+    assert app.icon.menu_updates == 1
+    saved = cfg_file.read_text(encoding="utf8")
+    assert "# keep comment" in saved and "language: zh-CN" in saved and "remote: gdrive" in saved
+
+    app.switch_language()
+    assert i18n.get_language() == "en"
+    assert menu.items[0].text == "View Status"
+    assert "language: en" in cfg_file.read_text(encoding="utf8")
+
+
+def test_tray_status_and_sample_template_dialogs(offline, monkeypatch):
+    app, cfg = offline
+    cfg["agents"] = {"claude_code": {"model": "anthropic/claude-sonnet:latest"}}
+    cfg["projects"] = {"myproj": {"path": str(app.root), "worktrees": {}}}
+    db = bridge.database(app.root)
+    shown = []
+    monkeypatch.setattr(app, "dialog", lambda *args: shown.append(args) or False)
+    try:
+        fake_bridge = SimpleNamespace(db=db, cfg=cfg)
+        app.action("status", fake_bridge, db)
+        app.action("sample", fake_bridge, db)
+        assert len(shown) == 2
+        assert "claude_code" in shown[0][1] and "myproj" in shown[0][1] and "unsupported" in shown[0][1]
+        assert 'target: "myproj"' in shown[1][1] and 'agent: "claude_code"' in shown[1][1]
+    finally:
+        db.close()
+
+
+def test_review_summary_code_priority_and_legacy_chinese_compat():
+    assert "session" in tray.review_summary("SESSION_MISMATCH", "en").lower()
+    assert "会话" in tray.review_summary("SESSION_MISMATCH", "zh-CN")
+    assert "source code" in tray.review_summary("SOURCE_LIKE", "en").lower()
+    assert "代码" in tray.review_summary("SOURCE_LIKE", "zh-CN")
+    # Legacy Chinese DB strings map safely in both languages without leaking secrets.
+    assert "session" in tray.review_summary("secret-xyz 会话不匹配", "en").lower()
+    assert "secret-xyz" not in tray.review_summary("secret-xyz 会话不匹配", "en")
+    assert "受限指令" in tray.review_summary("任务包含受限指令", "zh-CN")
+    assert "restricted command" in tray.review_summary("任务包含受限指令", "en").lower()
