@@ -1,5 +1,7 @@
 """Narrow CLI adapters. Never route stderr, raw transcripts or local paths to Drive."""
 import json
+import logging
+import secrets
 import os
 import re
 import msvcrt
@@ -11,19 +13,36 @@ from pathlib import Path
 
 from quota import validate_report
 from local_settings import executable
-from policy import Block, digest, require, safe_path, small, result_bytes
+from policy import Block, ID, digest, require, safe_path, small, result_bytes
 
 
 def run(args, *, cwd=None, timeout=100, allow_timeout=False):
     env = {k: v for k, v in os.environ.items()
            if not k.upper().startswith(("ORCA_", "RCLONE_", "GIT_"))}
-    p = subprocess.run([str(a) for a in args], shell=False, stdin=subprocess.DEVNULL,
-                       capture_output=True, cwd=cwd, timeout=timeout, env=env,
-                       creationflags=subprocess.CREATE_NO_WINDOW)
+    action = args[2] if args[1] == "agent" else args[1]
+    stage = action if action in ("launch", "send", "wait", "read", "installed", "models",
+                                "listremotes", "config", "mkdir", "lsjson", "cat", "copyto",
+                                "usage", "-C", "version", "--version") else "CLI"
+    tool = Path(args[0]).stem.lower()
+    if tool not in ("git", "rclone", "orca", "agy", "codex"):
+        tool = "CLI"
+    try:
+        p = subprocess.run([str(a) for a in args], shell=False, stdin=subprocess.DEVNULL,
+                           capture_output=True, cwd=cwd, timeout=timeout, env=env,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logging.error("工具=%s 阶段=%s 退出码=无 分类=%s", tool, stage,
+                      "超时" if isinstance(exc, subprocess.TimeoutExpired) else "启动失败")
+        raise
     if allow_timeout and p.returncode == 2:
         return None
     if p.returncode:
-        raise RuntimeError(f"{Path(args[0]).stem} {args[1]} exit {p.returncode}")
+        category = "调用失败"
+        if tool == "rclone":
+            category = {3: "目录不存在", 4: "文件不存在", 5: "可重试错误",
+                        7: "不可重试错误", 9: "无传输"}.get(p.returncode, category)
+        logging.error("工具=%s 阶段=%s 退出码=%s 分类=%s", tool, stage, p.returncode, category)
+        raise RuntimeError("CLI_FAILED")
     return p.stdout
 
 
@@ -32,7 +51,7 @@ def workspace(cfg, task, root):
     base = safe_path(os.path.expandvars(project["path"]), directory=True, cfg=cfg)
     path = safe_path(os.path.expandvars(project["worktrees"][task["worktree"]]), directory=True, cfg=cfg) if (
         "worktree" in task) else base
-    git = shutil.which("git.exe")
+    git = executable(cfg["git"], cfg) if cfg.get("git") else shutil.which("git.exe")
     require(git, "未找到 Git")
 
     def common(p):
@@ -50,6 +69,7 @@ def workspace(cfg, task, root):
 
 class Drive:
     def __init__(self, cfg):
+        self.cfg = cfg
         self.exe = executable(cfg["rclone"], cfg)
         self.remote = cfg["remote"] + ":"
         self.ids = {"in": cfg["inbox_id"], "out": cfg["outbox_id"]}
@@ -82,17 +102,38 @@ class Drive:
         self._copy_checked(file, expected, file.name, "--immutable", "--ignore-existing",
                            "--no-update-modtime")
 
+    def upload_status(self, root, tid, code):
+        require(re.fullmatch(ID, tid) and code in ("REJECTED", "REVIEW"), "无效回执")
+        name = f"{tid}.{code.lower()}.txt"
+        data = (code + "\n").encode("ascii")
+        if self.verify(name, data):
+            return
+        self._temporary(root / "data", data, name, "--immutable", "--ignore-existing",
+                        "--no-update-modtime")
+        require(self.verify(name, data), "状态回读未确认")
+
     def upload_quota(self, root, data):
         validate_report(data)
         name = "quota_status.txt"
         hits = [x for x in self.listing("out") if x["Name"].casefold() == name]
         require(not hits or (len(hits) == 1 and hits[0]["Name"] == name
                              and not hits[0].get("IsDir")), "额度文件同名冲突")
-        folder = safe_path(root / "data", directory=True)
-        with tempfile.NamedTemporaryFile(dir=folder, suffix=".txt", delete_on_close=False) as tmp:
-            tmp.write(data)
-            tmp.close()
-            self._copy_checked(Path(tmp.name), data, name, "--ignore-times")
+        self._temporary(root / "data", data, name, "--ignore-times")
+
+    def probe(self):
+        name = "bridge-doctor-" + secrets.token_hex(12) + ".txt"
+        data = b"ORCA_BRIDGE_DOCTOR_OK\n"
+        with tempfile.TemporaryDirectory() as folder:
+            self._temporary(Path(folder), data, name, "--immutable", "--ignore-existing")
+        require(self.verify(name, data), "体检回读未确认")
+
+    def _temporary(self, folder, data, name, *flags):
+        folder = safe_path(folder, directory=True)
+        with tempfile.TemporaryDirectory(dir=folder) as tmp:
+            path = Path(tmp) / "upload.txt"
+            with path.open("xb") as stream:
+                stream.write(data)
+            self._copy_checked(path, data, name, *flags)
 
     def _copy_checked(self, file, expected, name, *flags):
         # Deny other writers and deletion while rclone reads the approved bytes.

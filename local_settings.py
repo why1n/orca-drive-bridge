@@ -1,5 +1,6 @@
 """Local-only launch settings used by both the tray and console."""
 import os
+import sys
 import re
 import subprocess
 from pathlib import Path
@@ -8,18 +9,35 @@ import yaml
 
 from policy import Block, require, safe_path, small
 
-ROOT = Path(__file__).absolute().parent
+def app_root():
+    return Path(sys.executable if getattr(sys, "frozen", False) else __file__).absolute().parent
+
+
+ROOT = app_root()
+
+
+def _settings(root):
+    """Only literal SET assignments. No expansion, execution or subprocess secrets."""
+    path = safe_path(root / "local_env.bat", missing=True)
+    if not path.exists():
+        return {}
+    values = {}
+    for line in small(path).decode("utf-8-sig").splitlines():
+        match = re.fullmatch(r'(?i)@?set[ \t]+("?)((?:https?)_proxy|orca_smtp_pass)=([^"\r\n]*)\1',
+                             line.strip())
+        if match:
+            values[match[2].upper()] = match[3]
+    return values
+
+
+def smtp_password(root):
+    return "".join(_settings(root).get("ORCA_SMTP_PASS", "").split())
 
 
 def inherit_proxy(root):
-    """Read two literal SET values only. Never execute the batch file."""
-    path = safe_path(root / "local_env.bat", missing=True)
-    if not path.exists():
-        return
-    for line in small(path).decode("utf-8-sig").splitlines():
-        match = re.fullmatch(r'(?i)@?set[ \t]+("?)((?:https?)_proxy)=([^"\r\n]*)\1', line.strip())
-        if match:
-            os.environ[match[2].upper()] = match[3]
+    for name, value in _settings(root).items():
+        if name in ("HTTP_PROXY", "HTTPS_PROXY"):
+            os.environ[name] = value
 
 
 def executable(value, cfg=None):

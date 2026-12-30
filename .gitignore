@@ -11,6 +11,9 @@ rclone.conf*
 *.pfx
 *.p12
 credentials*.json
+client_secret*.json
+gmail_client*.json
+gmail_token*.json
 token*.json
 *.lnk
 /.ai/
@@ -48,3 +51,6 @@ node_modules/
 *.tmp
 *.zip
 *.7z
+/build/
+/dist/
+/SHA256SUMS.txt

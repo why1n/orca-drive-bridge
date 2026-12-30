@@ -1,10 +1,15 @@
 """Windows tray entry point. The existing bridge remains the only task processor."""
 import ctypes
+import sys
+import json
 import logging
 import os
 import subprocess
 import threading
-from contextlib import closing
+import time
+import re
+from collections import deque
+from contextlib import closing, nullcontext
 from pathlib import Path
 
 import bridge
@@ -56,11 +61,39 @@ def _fallback_icon(state):
     return img.resize((64, 64), Image.Resampling.LANCZOS)
 
 
+def install_hooks():
+    def report(origin, error, tb):
+        # Never format the exception, stack, filenames, locals or thread names.
+        while tb and tb.tb_next:
+            tb = tb.tb_next
+        logging.error("未捕获异常 来源=%s 分类=%s 行号=%d", origin,
+                      bridge.failure(error) if not isinstance(error, Block) else "POLICY",
+                      tb.tb_lineno if tb else 0)
+
+    sys.excepthook = lambda kind, error, tb: report("主线程", error, tb)
+    threading.excepthook = lambda args: report("后台线程", args.exc_value, args.exc_traceback)
+
+
+def guarded(callback):
+    def invoke():
+        try:
+            callback()
+        except Exception:
+            logging.warning("托盘菜单操作失败，继续运行")
+    return invoke
+
+
 def menu(ui, tray):
-    item = ui.MenuItem
+    def item(label, action):
+        return ui.MenuItem(label, guarded(action))
     return ui.Menu(
         item("立即刷新额度", tray.refresh),
         item(lambda _: "恢复轮询" if tray.paused else "暂停轮询", tray.toggle),
+        ui.Menu.SEPARATOR,
+        item("审核待确认任务", lambda: tray.request("audit")),
+        item("查看异常任务", lambda: tray.request("reviews")),
+        item("重新加载配置", lambda: tray.request("reload")),
+        item("运行环境体检", lambda: tray.request("doctor")),
         ui.Menu.SEPARATOR,
         item("打开运行日志", lambda: tray.open("logs/bridge.log")),
         item("打开配置文件", lambda: tray.open("config.yaml")),
@@ -70,14 +103,35 @@ def menu(ui, tray):
     )
 
 
+def review_summary(reason):
+    # Old databases may contain raw messages. Never display stored text directly.
+    if reason in ("CLI_FAILED", "TIMEOUT", "LOCAL_IO", "INVALID_DATA", "INTERNAL_ERROR"):
+        return {"CLI_FAILED": "工具调用失败", "TIMEOUT": "调用超时", "LOCAL_IO": "本地读写失败",
+                "INVALID_DATA": "返回数据无效", "INTERNAL_ERROR": "内部处理异常"}[reason]
+    for keyword, summary in (("会话", "会话校验失败"), ("请求", "请求校验失败"),
+                             ("发送意图", "无法确认是否已发送，请勿重复派发"),
+                             ("回读", "云盘回读未确认"), ("冲突", "文件或任务冲突"),
+                             ("上传", "上传状态需核实"), ("路由", "云盘路由已变化"),
+                             ("任务变化", "任务在派发前发生变化"), ("路径", "路径未通过校验"),
+                             ("保护", "涉及受保护目录"), ("密钥", "疑似敏感信息"),
+                             ("邮箱", "疑似邮箱"), ("源码", "摘要可能包含代码或日志"),
+                             ("回复", "回复归属或格式异常")):
+        if keyword in (reason or ""):
+            return summary
+    return "需核实任务状态，详情请查本地脱敏日志。"
+
+
 class Tray:
     def __init__(self, root):
         self.root = root
         self.icon = None
+        self.dialog_process = None
         self.images = {key: draw_icon(key) for key in COLORS}
         self.guard = threading.RLock()
         self.interrupt = threading.Event()
+        self.actions = deque()
         self.stopping = False
+        self.requested_exit = False
         self.paused = False
         self.failed = False
         self.poll_issue = ""
@@ -90,7 +144,7 @@ class Tray:
         if self.stopping:
             return "paused", "正在退出，等待当前操作结束"
         if self.failed:
-            return "error", "后台异常，请查日志并重启"
+            return "error", "后台异常，请重新加载配置或重启"
         parts = ["已暂停轮询" if self.paused else "运行中"]
         if self.poll_issue:
             parts.append(self.poll_issue)
@@ -146,12 +200,20 @@ class Tray:
                 os.startfile(str(path))
         except Exception:
             logging.warning("打开文件或目录失败")
-            if self.icon:
-                self.icon.notify("打开失败，请检查文件及其访问权限", NAME)
+            self.alert("打开失败，请检查文件及其访问权限")
 
     def exit(self):
+        self.requested_exit = True
+        self.stop()
+
+    def stop(self):
         with self.guard:
             self.stopping = True
+            if self.dialog_process:
+                try:
+                    self.dialog_process.terminate()
+                except OSError:
+                    logging.warning("审核窗口已关闭或无法终止")
             if self.reporter is not None:
                 self.reporter.stop.set()
                 self.reporter.wake.set()
@@ -165,50 +227,161 @@ class Tray:
             self.poll_issue = text
             self._paint()
 
-    def _poll(self, app):
-        interval = delay = app.cfg["poll_seconds"]
+    def request(self, action):
+        with self.guard:
+            if not self.stopping and action not in self.actions:
+                self.actions.append(action)
+                self.interrupt.set()
+
+    def alert(self, message):
+        try:
+            if self.icon and hasattr(self.icon, "notify"):
+                self.icon.notify(message, NAME)
+        except Exception:
+            logging.warning("托盘通知失败，继续轮询")
+
+    def dialog(self, title, body, approve=None):
+        # The private preview travels only through an anonymous pipe. Tcl runs on
+        # the child main thread; a native abort cannot tear down our SQLite worker.
+        args = ([sys.executable, "--internal-dialog"] if getattr(sys, "frozen", False)
+                else [sys.executable, "-I", "-B", str(self.root / "ui_dialog.py")])
+        try:
+            with self.guard:
+                if self.stopping:
+                    return False
+                child = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL, shell=False,
+                                         creationflags=subprocess.CREATE_NO_WINDOW)
+                self.dialog_process = child
+            with child:
+                output, _ = child.communicate(json.dumps([title, body, approve]).encode("ascii"))
+            if child.returncode and not self.stopping:
+                logging.error("审核窗口异常退出 退出码=%d，操作暂缓", child.returncode)
+                self.alert("审核窗口异常，已暂缓。请重试或使用命令行。")
+            return bool(approve and not self.stopping and child.returncode == 0
+                        and output == b"APPROVED")
+        except Exception:
+            logging.error("审核窗口启动或通信失败，操作暂缓")
+            self.alert("请检查 tkinter，或使用命令行审核。")
+            return False
+        finally:
+            with self.guard:
+                self.dialog_process = None
+
+    def reviews(self, db):
+        jobs = db.execute("SELECT id,reason FROM jobs WHERE state='review' ORDER BY rowid").fetchall()
+        if not jobs:
+            self.dialog("查看异常任务", "没有待核实任务。")
+        for tid, reason in jobs:
+            if self.stopping:
+                return
+            if not re.fullmatch(bridge.ID, tid):
+                continue
+            text = (review_summary(reason) + "\n\n请先核实 Orca 会话和云盘结果。"
+                    "关闭只更新本地记录，不会取消执行、重发或补传。")
+            if self.dialog(tid + " · 需核实", text, "关闭该任务"):
+                db.execute("UPDATE jobs SET state='closed' WHERE id=? AND state='review'", (tid,))
+                logging.info("%s 已人工关闭", tid)
+
+    def action(self, action, app, db):
+        if action == "doctor":
+            import setup_tools
+            if self.dialog("运行环境体检", "将在配置中的 outbox 写入并保留一个测试文件，"
+                           "并检查网络、Git 和 Orca。不会派发任务。", "运行体检"):
+                lines = []
+                setup_tools.doctor(self.root, lines.append)
+                self.dialog("体检结果", "\n".join(lines))
+        elif action == "reviews":
+            self.reviews(db)
+        elif action == "reload":
+            safe_path(self.root / "config.yaml")
+            candidate = bridge.Bridge(self.root, db, bridge.config(self.root))
+            logging.info("配置已重新加载")
+            return candidate
+        elif action == "audit":
+            if not app:
+                self.dialog("审核待确认任务", "请先修复配置并重新加载。")
+            elif not app.audit(lambda title, body: self.dialog(title, body, "批准")):
+                self.dialog("审核待确认任务", "没有待确认任务。")
+        return None
+
+    def task_status(self, app):
+        states = {r[0] for r in app.db.execute(
+            "SELECT DISTINCT state FROM jobs WHERE state IN ('review','pending','ready')")}
+        if "review" in states:
+            self._issue("需人工核实")
+        elif ("pending" in states and not app.cfg["auto_dispatch"]
+              or "ready" in states and not app.cfg["auto_upload"]
+              or app.db.execute("SELECT 1 FROM jobs WHERE held=1 AND "
+                                "state IN ('pending','ready') LIMIT 1").fetchone()):
+            self._issue("待审核")
+        else:
+            self._issue("")
+
+    def _poll(self, app, db):
+        interval = delay = app.cfg["poll_seconds"] if app else 60
         with self.guard:
             if self.stopping:
                 return
-            self.reporter = app.reporter
-            self.reporter.manual = True
-            self.reporter.on_result = self.quota_result
-            if self.refreshing:
-                self.reporter.wake.set()
-        with app.reporter:
+            self.failed = app is None
+            self.reporter = app.reporter if app else None
+            if app:
+                self.reporter.manual = True
+                self.reporter.on_result = self.quota_result
+                if self.refreshing:
+                    self.reporter.wake.set()
+            self._paint()
+        next_poll = 0
+        with app.reporter if app else nullcontext():
             while True:
                 with self.guard:
                     if self.stopping:
                         return
                     self.interrupt.clear()
+                    action = self.actions.popleft() if self.actions else None
                     paused = self.paused
-                if paused:
+                if action:
+                    try:
+                        candidate = self.action(action, app, db)
+                        if candidate:
+                            self._issue("")
+                            self.alert("已重新加载配置")
+                            return candidate
+                        if app:
+                            self.task_status(app)
+                    except Exception as exc:
+                        logging.warning("托盘操作=%s 分类=%s", action, bridge.failure(exc))
+                        self.dialog("操作未完成", bridge.failure(exc) + "。请检查配置和运行日志。")
+                    continue
+                if paused or not app:
                     self.interrupt.wait()
+                    next_poll = 0
+                    continue
+                remaining = next_poll - time.monotonic()
+                if remaining > 0:
+                    self.interrupt.wait(remaining)
                     continue
                 try:
                     app.tick()
-                    states = {r[0] for r in app.db.execute(
-                        "SELECT DISTINCT state FROM jobs WHERE state IN ('review','pending','ready')")}
-                    if "review" in states:
-                        self._issue("需人工核实")
-                    elif ("pending" in states and not app.cfg["auto_dispatch"]
-                          or "ready" in states and not app.cfg["auto_upload"]):
-                        self._issue("需命令行确认")
-                    else:
-                        self._issue("")
+                    self.task_status(app)
                     delay = interval
                 except Exception as exc:
-                    logging.error("托盘轮询失败 %s", type(exc).__name__)
+                    logging.error("托盘轮询失败 %s", bridge.failure(exc))
                     self._issue("轮询异常，将重试")
                     delay = min(delay * 2, 600)
-                self.interrupt.wait(delay)
+                next_poll = time.monotonic() + delay
 
     def _run(self):
         try:
             # SQLite is created, used and closed on this worker thread only.
             with closing(bridge.database(self.root)) as db:
-                app = bridge.Bridge(self.root, db, bridge.config(self.root))
-                self._poll(app)
+                try:
+                    app = bridge.Bridge(self.root, db, bridge.config(self.root))
+                except Exception as exc:
+                    logging.error("托盘启动失败 分类=%s", bridge.failure(exc))
+                    app = None
+                while not self.stopping:
+                    app = self._poll(app, db)
         except Exception as exc:
             logging.error("托盘后台异常 %s", str(exc) if isinstance(exc, Block) else type(exc).__name__)
             with self.guard:
@@ -239,7 +412,7 @@ class Tray:
         finally:
             with self.guard:
                 self.icon = None
-            self.exit()
+            self.stop()
             if self.worker.ident is not None:
                 self.worker.join()
 
@@ -250,10 +423,20 @@ def main(root=bridge.ROOT):
         log = safe_path(root / "logs/bridge.log", missing=True)
         logging.basicConfig(filename=log, encoding="utf-8", level=logging.INFO,
                             format="%(asctime)s %(message)s")
+        install_hooks()
         with bridge.locked(root):
             inherit_proxy(root)
             logging.info("托盘版启动")
-            Tray(root).run()
+            while True:
+                ui = Tray(root)
+                try:
+                    ui.run()
+                    if ui.requested_exit:
+                        break
+                    logging.error("托盘消息循环意外结束，正在恢复")
+                except Exception:
+                    logging.error("托盘 UI 异常，正在恢复")
+                time.sleep(2)
             logging.info("托盘版已停止")
         return 0
     except Exception as exc:

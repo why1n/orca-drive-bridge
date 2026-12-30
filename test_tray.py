@@ -56,7 +56,8 @@ def test_menu_and_colors(tmp_path):
     app.icon = Icon()
     menu = tray.menu(pystray, app)
     labels = [m.text for m in menu.items if m is not pystray.Menu.SEPARATOR]
-    assert labels == ["立即刷新额度", "暂停轮询", "打开运行日志", "打开配置文件", "打开项目目录", "退出"]
+    assert labels == ["立即刷新额度", "暂停轮询", "审核待确认任务", "查看异常任务",
+                      "重新加载配置", "运行环境体检", "打开运行日志", "打开配置文件", "打开项目目录", "退出"]
     assert len({image.tobytes() for image in app.images.values()}) == 3
     assert app.status()[0] == "running"
     app.toggle()
@@ -180,7 +181,7 @@ def test_pause_resume_and_async_quota_when_timer_disabled(offline, monkeypatch):
 
 
 @pytest.mark.parametrize("state,expected", [
-    ("review", "需人工核实"), ("pending", "需命令行确认"), ("ready", "需命令行确认"),
+    ("review", "需人工核实"), ("pending", "待审核"), ("ready", "待审核"),
     ("error", "轮询异常")])
 def test_status_from_real_worker(offline, monkeypatch, state, expected, caplog):
     app, cfg = offline
@@ -246,3 +247,119 @@ def test_setup_failure_keeps_exit_available(offline, monkeypatch):
     assert not app.refreshing
     app.exit()
     assert app.icon.stopped.wait(3)
+
+
+def test_review_window_keeps_old_errors_private_and_closes_one(offline, monkeypatch):
+    app, cfg = offline
+    db = bridge.database(app.root)
+    seen = []
+    try:
+        db.executemany("INSERT INTO jobs(id,state,reason) VALUES(?, 'review', ?)",
+                       [("T-00000001", "private-token 会话不匹配"), ("T-00000002", "private-data")])
+
+        def decide(title, body, label):
+            seen.append((title, body, label))
+            return "00000001" in title
+
+        monkeypatch.setattr(app, "dialog", decide)
+        app.action("reviews", None, db)
+        assert [r[0] for r in db.execute("SELECT state FROM jobs ORDER BY id")] == ["closed", "review"]
+        assert "private" not in str(seen) and "会话" in str(seen)
+        assert all(label == "关闭该任务" for _, _, label in seen)
+    finally:
+        db.close()
+
+
+def test_queued_audit_runs_on_worker_while_paused(offline, monkeypatch):
+    app, _ = offline
+    done = threading.Event()
+    shown = []
+
+    def audit(self, ask):
+        self.db.execute("SELECT 1")
+        assert not ask("测试任务", "仅供预览")
+        done.set()
+        return 1
+
+    monkeypatch.setattr(bridge.Bridge, "audit", audit)
+    monkeypatch.setattr(app, "dialog", lambda *args: shown.append(args) or False)
+    app.toggle()
+    app.worker.start()
+    app.request("audit")
+    assert done.wait(4)
+    assert shown == [("测试任务", "仅供预览", "批准")] and app.paused
+
+
+def test_worker_reloads_and_keeps_good_config_on_error(offline, monkeypatch):
+    app, cfg = offline
+    (app.root / "config.yaml").touch()
+    first, second, failed = threading.Event(), threading.Event(), threading.Event()
+    seen = []
+
+    def tick(job):
+        seen.append(job.cfg["poll_seconds"])
+        if seen[-1] == 15:
+            second.set()
+        else:
+            first.set()
+
+    monkeypatch.setattr(bridge.Bridge, "tick", tick)
+    monkeypatch.setattr(app, "dialog", lambda *args: failed.set())
+    app.worker.start()
+    assert first.wait(3)
+    old = app.reporter
+    monkeypatch.setattr(bridge, "config", Mock(side_effect=ValueError("private")))
+    app.request("reload")
+    assert failed.wait(3) and old is app.reporter
+    monkeypatch.setattr(bridge, "config", lambda root: dict(cfg, poll_seconds=15))
+    app.request("reload")
+    assert second.wait(4) and seen[-1] == 15
+    assert app.reporter is not old and not old.thread.is_alive()
+
+
+def test_tray_doctor_requires_explicit_click(offline, monkeypatch):
+    import setup_tools
+    app, _ = offline
+    run = Mock()
+    monkeypatch.setattr(setup_tools, "doctor", run)
+    monkeypatch.setattr(app, "dialog", Mock(side_effect=[False, True, False]))
+    app.action("doctor", None, None)
+    run.assert_not_called()
+    app.action("doctor", None, None)
+    run.assert_called_once()
+
+
+def test_hooks_redact_message_and_thread(offline, monkeypatch, caplog):
+    import sys
+    monkeypatch.setattr(sys, "excepthook", None)
+    monkeypatch.setattr(threading, "excepthook", None)
+    tray.install_hooks()
+    secret = "secret-exception-details"
+    error = RuntimeError(secret)
+    sys.excepthook(RuntimeError, error, None)
+    threading.excepthook(SimpleNamespace(exc_value=error, exc_traceback=None))
+    assert "主线程" in caplog.text and "后台线程" in caplog.text and secret not in caplog.text
+
+
+@pytest.mark.parametrize("code,output,approved", [(0, b"APPROVED", True), (0, b"", False),
+                                                  (0x80000003, b"APPROVED", False)])
+def test_isolated_dialog_requires_clean_approval(offline, monkeypatch, code, output, approved):
+    from unittest.mock import MagicMock
+    app, _ = offline
+    proc = MagicMock(returncode=code)
+    proc.communicate.return_value = (output, b"")
+    start = Mock(return_value=proc)
+    monkeypatch.setattr(subprocess, "Popen", start)
+    assert app.dialog("demo", "private-preview", "批准") is approved
+    assert "private-preview" not in str(start.call_args)
+    assert b"private-preview" in proc.communicate.call_args.args[0]
+    assert app.dialog_process is None and not app.stopping
+
+
+def test_notification_and_menu_failure_are_contained(offline, caplog):
+    app, _ = offline
+    app.icon.notify = Mock(side_effect=RuntimeError("sensitive detail"))
+    app.alert("test")
+    tray.guarded(Mock(side_effect=RuntimeError("sensitive detail")))()
+    assert not app.stopping and "sensitive detail" not in caplog.text
+    assert "通知失败" in caplog.text and "菜单操作失败" in caplog.text

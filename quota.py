@@ -6,10 +6,19 @@ import subprocess
 from local_settings import executable
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
-from policy import require, safe_path, scan_sensitive
+from policy import Block, require, safe_path, scan_sensitive
+
+UTC = timezone.utc
+
+
+def iso(text):
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    return datetime.fromisoformat(text)
+
 
 # Read only the signed-in local CLI's rate-limit windows over stdio.
 def _codex_windows(stream_in, stream_out):
@@ -41,6 +50,10 @@ def codex_windows(exe):
         deadline.start()
         try:
             return _codex_windows(child.stdin, child.stdout)
+        except Exception:
+            logging.warning("工具=codex 阶段=rateLimits 退出码=%s 分类=无可用额度响应",
+                            child.poll() if child.poll() is not None else "未知")
+            raise
         finally:
             deadline.cancel()
             child.stdin.close()
@@ -50,24 +63,62 @@ def codex_windows(exe):
                 child.kill()
 
 
-def quota_tools():
-    # Prefer the desktop installs when present, otherwise search PATH.
+def quota_tool(name, cfg):
+    if cfg.get(name):
+        return executable(cfg[name], cfg)
     local = Path.home() / "AppData/Local"
-    versions = (local / "OpenAI/Codex/bin").glob("*/codex.exe")
-    codex = max(versions, key=lambda p: p.stat().st_mtime, default=None)
-    agy = local / "agy/bin/agy.exe"
-    return (safe_path(codex) if codex else executable("codex.exe"),
-            safe_path(agy) if agy.exists() else executable("agy.exe"))
+    if name == "codex":
+        versions = (local / "OpenAI/Codex/bin").glob("*/codex.exe")
+        path = max(versions, key=lambda p: p.stat().st_mtime, default=None)
+    else:
+        path = local / "agy/bin/agy.exe"
+    if path and path.exists():
+        return safe_path(path, cfg=cfg)
+    return executable(name + ".exe", cfg)
 
 
-def collect():
+def quota_failure(exc):
+    if isinstance(exc, Block):
+        return str(exc)
+    if isinstance(exc, (KeyError, TypeError, ValueError)):
+        return "额度响应字段异常"
+    if isinstance(exc, (OSError, subprocess.TimeoutExpired)):
+        return "工具不可用或超时"
+    return "工具调用失败"
+
+
+def collect(cfg=None):
     from adapters import run
 
-    codex, agy = quota_tools()
+    cfg = cfg or {}
+    agents = cfg.get("agents", ("codex", "antigravity"))
+
+    def read(name):
+        tool = quota_tool(name, cfg)
+        if name == "codex":
+            return codex_windows(tool)
+        return json.loads(run([tool, "usage", "--json"], timeout=35))
+
     with ThreadPoolExecutor(max_workers=2) as workers:
-        a = workers.submit(codex_windows, codex)
-        b = workers.submit(run, [agy, "usage", "--json"], timeout=35)
-        return format_report(a.result(), json.loads(b.result()), datetime.now().astimezone())
+        pending = {name: workers.submit(read, name)
+                   for name, agent in (("codex", "codex"), ("agy", "antigravity"))
+                   if agent in agents}
+    now = datetime.now().astimezone()
+    reports = []
+    for name, future in pending.items():
+        try:
+            data = future.result()
+            if name == "codex":
+                reports.append(format_report(data, None, now))
+            else:
+                reports.append(format_report(None, data, now))
+        except Exception as exc:
+            logging.warning("额度采集失败 工具=%s 阶段=读取或校验 分类=%s", name, quota_failure(exc))
+    require(reports, "无完整额度池")
+    lines = reports[0].splitlines()[:2]
+    for report_data in reports:
+        lines.extend(report_data.splitlines()[2:])
+    return validate_report(b"\n".join(lines) + b"\n")
 
 
 def _number(value, high):
@@ -96,15 +147,16 @@ def format_report(codex, agy, now):
             require(reset.utcoffset() is not None and reset > now, "过期额度")
         rows[key] = (remaining, _utc(reset) if reset else "-")
 
-    for entry in codex:
+    for entry in codex or ():
         window = {300: "5h", 10080: "weekly"}[entry["windowDurationMins"]]
         stamp = entry["resetsAt"]
         require(stamp is None or type(stamp) is int, "时间格式异常")
         add("Codex", window, 100 - _number(entry["usedPercent"], 100),
             datetime.fromtimestamp(stamp, UTC) if stamp is not None else None)
 
-    require(agy["status"] == "SUCCESS" and agy["command"]["name"] == "usage", "AGY 查询失败")
-    for group in agy["command"]["data"]["groups"]:
+    if agy is not None:
+        require(agy["status"] == "SUCCESS" and agy["command"]["name"] == "usage", "AGY 查询失败")
+    for group in agy["command"]["data"]["groups"] if agy is not None else ():
         # Never interpolate provider labels, IDs, descriptions or any raw responses.
         match = re.match(r"^(Gemini|Claude)\b", group["name"], re.I)
         if not match:
@@ -117,9 +169,9 @@ def format_report(codex, agy, now):
                 continue
             stamp = bucket.get("reset_time")
             add(pool, window, 100 * _number(bucket["remaining_fraction"], 1),
-                datetime.fromisoformat(stamp) if stamp is not None else None)
+                iso(stamp) if stamp is not None else None)
 
-    require(all((p, w) in rows for p in POOLS[:2] for w in WINDOWS), "额度窗口不完整")
+    require(any(all((p, w) in rows for w in WINDOWS) for p in POOLS), "额度窗口不完整")
     lines = ["Local " + now.isoformat(timespec="seconds"), "UTC " + _utc(now)]
     for pool in POOLS:
         for window in WINDOWS:
@@ -141,29 +193,30 @@ def validate_report(data):
     text = data.decode("ascii")
     scan_sensitive(text)
     lines = text[:-1].split("\n")
-    require(6 <= len(lines) <= 8
+    require(4 <= len(lines) <= 8
             and re.fullmatch("Local " + _TIME + r"[+-][0-9]{2}:[0-9]{2}", lines[0])
             and re.fullmatch("UTC " + _TIME + "Z", lines[1]), "采集时间异常")
-    taken = datetime.fromisoformat(lines[1][4:])
+    taken = iso(lines[1][4:])
     require(taken == datetime.fromisoformat(lines[0][6:]), "采集时间不一致")
     seen = set()
     for line in lines[2:]:
         m = _ROW.fullmatch(line)
         require(m and (m[1], m[2]) not in seen, "非白名单额度字段")
         seen.add((m[1], m[2]))
-        require(m[3] == "100.00" if m[4] == "-" else datetime.fromisoformat(m[4]) > taken,
+        require(m[3] == "100.00" if m[4] == "-" else iso(m[4]) > taken,
                 "无效重置时间")
-    require(all((p, w) in seen for p in POOLS[:2] for w in WINDOWS), "缺少必需窗口")
+    require(any(all((p, w) in seen for w in WINDOWS) for p in POOLS), "缺少必需窗口")
     return data
 
 
 def report(root, drive):
     try:
-        data = collect()
+        stage = "采集"
+        data = collect(drive.cfg)
+        stage = "rclone 上传"
         drive.upload_quota(root, data)
-    except Exception:
-        # Exception text and subprocess output can contain private data.
-        logging.warning("额度刷新失败，跳过本次更新")
+    except Exception as exc:
+        logging.warning("额度刷新失败 阶段=%s 分类=%s", stage, quota_failure(exc))
         return False
     logging.info("额度快照已更新")
     return True
