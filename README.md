@@ -41,7 +41,10 @@ winget install --id Rclone.Rclone -e
 
 - **Git for Windows**: https://git-scm.com/download/win
 - **rclone**: https://rclone.org/downloads/
-- **Orca**: Install and launch Orca, register at least one local Git repository (with at least one commit), and sign in to at least one agent (e.g., Codex, Antigravity, or any other Orca-compatible agent).
+- **Orca** *(installed separately; not bundled and not installed by the `winget` commands above)*:
+  - Obtain and install the Orca desktop app and CLI (`orca.exe`, typically located at `%LOCALAPPDATA%\Programs\orca\resources\bin\orca.exe` or on your `PATH`) from your Orca distribution channel.
+  - Launch Orca, sign in to at least one local agent (such as Codex, Antigravity, or any other Orca-compatible agent), and register at least one local Git repository (with at least one commit).
+  - You can verify Orca CLI readiness in PowerShell with `orca agent installed --environment local --json` (if `orca.exe` is not on `PATH`, the setup wizard will auto-detect common install locations or let you enter its full path).
 
 ### 2. Download & Run the First-Time Wizard
 

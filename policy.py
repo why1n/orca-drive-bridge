@@ -100,19 +100,75 @@ SECRET = re.compile(
     r"oauth(?:2)?(?:[-_ ]?token)?|client[-_ ]?secret|password|orca_smtp_pass|"
     r"secret|authorization|cookie|token|密码|密钥)[\"']*\s*[:=]\s*\S+|"
     r"(?:密钥|密码)\s+[A-Za-z0-9_./+=-]{8,}|"
-    r"(?:api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|password|token)"
-    r"\s+(?=[A-Za-z0-9_./+=-]{8,}(?:\s|$))"
-    r"(?=[A-Za-z0-9_./+=-]*(?:\d|[_./+=-]|(?-i:[a-z][A-Z])))[A-Za-z0-9_./+=-]{8,}|"
     r"-----BEGIN [^-]*(?:PRIVATE KEY|CERTIFICATE)|(?<![a-z0-9])(?:sk-|gh[pousr]_|github_pat_|"
     r"AIza|AKIA|ya29\.|1//|xox[baprs]-|eyJ)[\w./+=-]{8,}")
+NATURAL_SECRET = re.compile(
+    r"(?i)(?<![a-z0-9_])(?:"
+    r"api[-_ ]?key|secret[-_ ]?key|private[-_ ]?key|access[-_ ]?key|"
+    r"client[-_ ]?secret|app[-_ ]?password|"
+    r"(?:access|refresh|id|auth|oauth2?|bearer|session)[-_ ]?token|"
+    r"password|passphrase|passwd|secret|token|cookie"
+    r")(?![a-z0-9_])"
+    r"(?=(?:"
+    r"(?P<linker>(?:\s+(?:for|of)\s+[A-Za-z0-9_.-]{1,32})?"
+    r"\s+(?:(?:(?:is|was)\s+)?(?:set|changed|updated)\s+to|equal\s+to|equals|is|was)"
+    r"(?:\s+(?:now|currently|still))?)"
+    r"(?:\s*[:=]\s*|\s+)(?P<linked>\S+)"
+    r"|\s+(?P<direct>\S+)))"
+)
+_BENIGN_SECRET_WORDS = frozenset({
+    "base64", "base64-encoded", "base64url", "base32",
+    "sha256", "sha-256", "sha512", "sha-512", "sha384",
+    "oauth2", "utf-8", "utf-16", "pkcs12", "rs256", "hs256", "es256",
+    "tls1.2", "tls1.3", "http/2", "http/1.1",
+})
+_BENIGN_QUOTED_STATUS = frozenset({
+    "required", "optional", "invalid", "valid", "expired", "missing",
+    "empty", "disabled", "enabled", "unchanged", "redacted", "hidden",
+    "masked", "unknown", "default", "placeholder", "example", "sample",
+    "none", "null", "true", "false",
+})
+_OUTER_OPEN = "\"'`([{<"
+_OUTER_CLOSE = ".,;:!?)]}>，。；！？、\"'`"
 OPAQUE_TOKEN = re.compile(r"[A-Za-z0-9+/=_-]{48,}")
+
+
+def _looks_like_secret_value(raw, *, linked):
+    trimmed = raw.rstrip(".,;:!?)]}>，。；！？、")
+    quoted = len(trimmed) >= 2 and trimmed[0] in "\"'`" and trimmed[-1] == trimmed[0]
+    val = trimmed.lstrip(_OUTER_OPEN).rstrip(_OUTER_CLOSE)
+    min_len = 6 if linked else 8
+    if len(val) < min_len:
+        return False
+    low = val.casefold()
+    if low in _BENIGN_SECRET_WORDS:
+        return False
+    if quoted and linked and low not in _BENIGN_QUOTED_STATUS:
+        return True
+    if re.fullmatch(r"[A-Za-z]+", val):
+        return bool(re.search(r"[a-z][A-Z]", val))
+    if re.fullmatch(r"[a-z]+-[a-z]+", val):
+        return False
+    return bool(re.search(r"(?:\d|[a-z][A-Z]|[_./+=@#$%^&*!~-])", val))
+
+
+def _has_natural_secret(norm):
+    for match in NATURAL_SECRET.finditer(norm):
+        if match.group("linked") is not None:
+            if _looks_like_secret_value(match.group("linked"), linked=True):
+                return True
+        elif match.group("direct") is not None:
+            if _looks_like_secret_value(match.group("direct"), linked=False):
+                return True
+    return False
 
 
 def check_secrets(norm):
     # Only named signatures may match across spaces. Joining an English sentence
     # produces a long string that would otherwise look like an opaque credential.
     require_code(not OPAQUE_TOKEN.search(norm) and not SECRET.search(norm)
-                 and not SECRET.search(re.sub(r"[\t ]+", "", norm)), "SUSPECTED_SECRET")
+                 and not SECRET.search(re.sub(r"[\t ]+", "", norm))
+                 and not _has_natural_secret(norm), "SUSPECTED_SECRET")
 
 
 # Validate literals only. Never resolve or fetch a task URL.

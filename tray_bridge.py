@@ -35,9 +35,18 @@ REASON_CODES = {
     "INVALID_FIELD", "UNAUTHORIZED_TARGET_OR_AGENT", "UNAUTHORIZED_WORKTREE",
     "SIZE_EXCEEDED", "TASK_TOO_LARGE", "CONTROL_CHAR", "FILENAME_ID_MISMATCH",
     "INVALID_HANDOFF_FLAG",
+    "CHAT_NOT_STARTED", "TURN_UNCONFIRMED", "EMPTY_RESULT", "ORCA_UNCONFIRMED",
+    "PROMPT_FILE_MODIFIED", "UPLOAD_FILE_CHANGED", "SNAPSHOT_CHANGED",
+    "TARGET_CHANGED", "RESULT_FORMAT_ERROR", "DRIVE_LIST_ERROR",
+    "BRIDGE_DIR_FORBIDDEN", "GIT_NOT_FOUND", "GIT_ROOT_REQUIRED",
+    "WORKTREE_MISMATCH", "INVALID_PATH", "PATH_NOT_FOUND", "LINK_REJECTED",
+    "INVALID_FILE_TYPE",
 }
 
 LEGACY_REASON_KEYWORDS = (
+    ("独立 Chat", "CHAT_NOT_STARTED"),
+    ("独立轮次", "TURN_UNCONFIRMED"),
+    ("结果为空", "EMPTY_RESULT"),
     ("会话", "SESSION_MISMATCH"),
     ("请求", "REQUEST_MISMATCH"),
     ("发送意图", "SEND_UNCERTAIN"),
@@ -514,21 +523,23 @@ class Tray:
         projects_str = ", ".join(app.cfg["projects"].keys())
         quota_supported = bool(quota.supported_agents(app.cfg))
         quota_str = (
-            f"enabled ({app.cfg.get('quota_report_interval_minutes', 15)}m)"
+            t("tray.status_val.enabled_interval",
+              minutes=app.cfg.get("quota_report_interval_minutes", 15))
             if app.cfg.get("quota_report_enabled") and quota_supported
-            else ("unsupported" if not quota_supported else "disabled")
+            else (t("tray.status_val.unsupported") if not quota_supported
+                  else t("tray.status_val.disabled"))
         )
         mail_str = (
-            app.cfg.get("notify_email_mode", "gmail_api")
+            t("tray.status_val.mail_enabled", mode=app.cfg.get("notify_email_mode", "gmail_api"))
             if app.cfg.get("notify_email_enabled")
-            else "disabled"
+            else t("tray.status_val.disabled")
         )
         body = t(
             "tray.dialog.status_body",
             state=summary_state,
             language=t("meta.name"),
-            auto_dispatch=app.cfg["auto_dispatch"],
-            auto_upload=app.cfg["auto_upload"],
+            auto_dispatch=t("common.on") if app.cfg["auto_dispatch"] else t("common.off"),
+            auto_upload=t("common.on") if app.cfg["auto_upload"] else t("common.off"),
             agents=agents_str,
             projects=projects_str,
             pending=counts["pending"],

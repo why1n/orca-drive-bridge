@@ -41,7 +41,10 @@ winget install --id Rclone.Rclone -e
 
 - **Git for Windows**：https://git-scm.com/download/win
 - **rclone**：https://rclone.org/downloads/
-- **Orca**：安装并启动 Orca，登记至少一个有提交记录的本机 Git 仓库，并登录至少一个代理（如 Codex、Antigravity 或其他兼容代理）。
+- **Orca** *（需单独获取安装，不包含在本免安装包内，也不会由上面的 `winget` 命令安装）*：
+  - 请先通过你的 Orca 官方/既有分发渠道安装 Orca 桌面端及其命令行工具 `orca.exe`（常见路径为 `%LOCALAPPDATA%\Programs\orca\resources\bin\orca.exe` 或已加入 `PATH`）。
+  - 启动 Orca，至少安装并登录一个本机代理（如 Codex、Antigravity 或其他兼容代理），并登记至少一个已有提交记录的本机 Git 仓库。
+  - 可在 PowerShell 运行 `orca agent installed --environment local --json` 确认 CLI 就绪（若未加入 `PATH`，首次配置向导也会自动探测常见安装路径，或允许手动填写完整路径）。
 
 ### 2. 下载并运行首次配置向导
 

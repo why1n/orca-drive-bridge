@@ -2130,3 +2130,139 @@ def test_cli_entry_pauses_on_finish_and_error(monkeypatch, capsys):
     monkeypatch.setattr(bridge, "main", lambda: (_ for _ in ()).throw(Block("boom")))
     assert cli_entry.main() == 1 and len(prompts) == 2
     assert "boom" in capsys.readouterr().out
+
+
+# --- v0.4.1 Regression Tests ---
+
+
+@pytest.mark.parametrize("text", [
+    "My password is DemoOnly123",
+    "The API key is DemoOnly123456789",
+    "secret is DemoOnly123",
+    "The token is Abc12345.",
+    "client secret is my_secret_val",
+    "refresh token is tok_987654",
+    'password is "DemoOnly123".',
+    'secret is "mysecretpass"',
+    "The API key for prod is DemoOnly123456789",
+    "password was set to Pass12345",
+    "Check password token is DemoOnly123",
+    "API key is: DemoOnly123456789",
+])
+def test_natural_language_secrets_blocked_inbound_outbound_and_soft_override(f, text):
+    with pytest.raises(Block) as in_err:
+        parse(ticket(text), f.cfg)
+    assert in_err.value.code == "SUSPECTED_SECRET"
+
+    for allow_source in (False, True):
+        with pytest.raises(Block) as out_err:
+            result_bytes(T, text, f.cfg, allow_source=allow_source)
+        assert out_err.value.code == "SUSPECTED_SECRET"
+
+
+@pytest.mark.parametrize("secret_reply", [
+    "Summary: password is DemoOnly123",
+    "Summary: API key is DemoOnly123456789",
+    "Summary: secret is my_secret_99",
+    "Summary: token is Abc12345",
+])
+def test_natural_language_secrets_blocked_in_auto_upload_flow(f, secret_reply):
+    f.cfg.update(auto_dispatch=True, auto_upload=True)
+    f.answer = secret_reply
+    f.restart()
+    f.cycle()
+    assert f.state == "review"
+    assert f.app.get(T)["reason"] == "SUSPECTED_SECRET"
+    assert f.out is None
+
+
+@pytest.mark.parametrize("text", [
+    "Summary: Fixed password validation.",
+    "Explain how token expiration works",
+    "Explain how token expiration works.",
+    "No app password is required",
+    "No app password is required.",
+    "The password is case-sensitive and the token is base64 encoded.",
+    "Summary: Updated secret rotation and token validation.",
+    "Summary: Fixed password validation.\nChanges: Added empty check.\nNotes: No app password is required.",
+])
+def test_v041_english_prose_not_falsely_blocked_and_auto_uploads(f, text):
+    assert parse(ticket(text), f.cfg)["body"] == text
+    assert text.encode() in result_bytes(T, text, f.cfg)
+
+    f.cfg.update(auto_dispatch=True, auto_upload=True)
+    f.answer = text
+    f.restart()
+    f.cycle()
+    assert f.state == "archived" and f.out is not None
+    assert text.encode() in f.out
+
+
+def test_zero_byte_and_whitespace_config_treated_as_empty_template_for_init(f, monkeypatch):
+    import setup_tools as setup
+    example = (bridge.ROOT / "config.example.yaml").read_bytes()
+    (f.root / "config.example.yaml").write_bytes(example)
+    cfg_path = f.root / "config.yaml"
+
+    # 0-byte, whitespace-only, and BOM-only files are all empty templates.
+    for raw in (b"", b"   \r\n\t\n", b"\xef\xbb\xbf"):
+        cfg_path.write_bytes(raw)
+        assert setup.is_empty_template(f.root, cfg_path)
+
+    # Comment-only file is preserved rather than treated as blank.
+    cfg_path.write_text("# user comment\n", encoding="utf8")
+    assert not setup.is_empty_template(f.root, cfg_path)
+
+    # --init runs cleanly over a 0-byte config.yaml and produces valid config.
+    cfg_path.write_bytes(b"")
+    (f.root / "git.exe").touch()
+    monkeypatch.setattr(setup, "detect", lambda name: f.root / (name + ".exe"))
+    answers = iter(["1", "", "", "", "1", "1", "1", "", str(f.project), "", "2",
+                    "sampleInbox", "sampleOutbox", "n"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+    monkeypatch.setattr(setup, "check_network", lambda proxy: None)
+    monkeypatch.setattr(setup, "proxy_address", lambda: "")
+
+    def orca(args, **kw):
+        if args[1] == "listremotes":
+            return b"gdrive: drive\n"
+        if args[2] == "installed":
+            data = {"agents": [{"id": "codex"}]}
+        else:
+            data = {"agent": "codex", "models": [
+                {"id": "gpt-6.3-astra", "efforts": ["medium"], "defaultEffort": "medium"}]}
+        return json.dumps(dict(ok=True, result=data)).encode()
+
+    monkeypatch.setattr(setup, "run", orca)
+    setup.initialize(f.root)
+    cfg = bridge.config(f.root)
+    assert cfg["inbox_id"] == "sampleInbox" and cfg["outbox_id"] == "sampleOutbox"
+    assert not setup.is_empty_template(f.root, cfg_path)
+
+
+def test_cli_help_bilingual_localization_and_all_flags_documented():
+    import i18n
+    i18n.set_language("en")
+    en_help = bridge.build_parser().format_help()
+    assert "usage:" in en_help and "options:" in en_help
+    assert "show this help message and exit" in en_help
+    assert "--once" in en_help and "single poll cycle" in en_help.lower()
+    assert "--close-review ID" in en_help and "without resending" in en_help.lower()
+
+    i18n.set_language("zh-CN")
+    zh_help = bridge.build_parser().format_help()
+    assert "用法:" in zh_help and "选项:" in zh_help
+    assert "显示此帮助信息并退出" in zh_help
+    assert "usage:" not in zh_help and "options:" not in zh_help
+    assert "show this help message and exit" not in zh_help
+    assert "--once" in zh_help and "一轮" in zh_help
+    assert "--close-review ID" in zh_help and "关闭" in zh_help
+    i18n.set_language("en")
+
+
+def test_locale_keys_strict_one_to_one_alignment():
+    en = json.loads((bridge.ROOT / "locales/en.json").read_text(encoding="utf8"))
+    zh = json.loads((bridge.ROOT / "locales/zh-CN.json").read_text(encoding="utf8"))
+    assert set(en.keys()) == set(zh.keys())
+    assert all(isinstance(v, str) and v for v in en.values())
+    assert all(isinstance(v, str) and v for v in zh.values())

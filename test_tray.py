@@ -560,3 +560,90 @@ def test_review_summary_code_priority_and_legacy_chinese_compat():
     assert "secret-xyz" not in tray.review_summary("secret-xyz 会话不匹配", "en")
     assert "受限指令" in tray.review_summary("任务包含受限指令", "zh-CN")
     assert "restricted command" in tray.review_summary("任务包含受限指令", "en").lower()
+
+
+def test_zero_byte_config_triggers_tray_wizard(tmp_path, monkeypatch):
+    import sys
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    (tmp_path / "OrcaDriveBridge-cli.exe").touch()
+    (tmp_path / "config.yaml").write_bytes(b"")
+    box = Mock(return_value=6)
+    popen = Mock()
+    monkeypatch.setattr(tray.ctypes.windll.user32, "MessageBoxW", box)
+    monkeypatch.setattr(tray.subprocess, "Popen", popen)
+    monkeypatch.setattr(tray.Tray, "run", Mock(side_effect=AssertionError("should not enter tray")))
+
+    assert tray.main(tmp_path) == 0
+    box.assert_called_once()
+    popen.assert_called_once()
+    cmd = popen.call_args.args[0]
+    assert "--init" in cmd and "--pause" in cmd
+
+
+def test_tray_status_dialog_chinese_localization_no_raw_bools_or_english(offline, monkeypatch):
+    app, cfg = offline
+    i18n.set_language("zh-CN")
+    db = bridge.database(app.root)
+    shown = []
+    monkeypatch.setattr(app, "dialog", lambda *args: shown.append(args) or False)
+    try:
+        # Case 1: Codex enabled, quota enabled (15m), mail enabled (gmail_api), mixed bools.
+        cfg.update(
+            language="zh-CN",
+            auto_dispatch=True,
+            auto_upload=False,
+            quota_report_enabled=True,
+            quota_report_interval_minutes=15,
+            notify_email_enabled=True,
+            notify_email_mode="gmail_api",
+            agents={"codex": {"model": "gpt-6.3-astra"}},
+        )
+        fake_bridge = SimpleNamespace(db=db, cfg=cfg)
+        app.action("status", fake_bridge, db)
+        body1 = shown[-1][1]
+        assert "自动派发：开启 | 自动上传：关闭" in body1
+        assert "已启用（每 15 分钟）" in body1
+        assert "已启用（gmail_api）" in body1
+        for raw in ("True", "False", "enabled (", "disabled", "unsupported"):
+            assert raw not in body1
+
+        # Case 2: Quota disabled, mail disabled.
+        cfg.update(quota_report_enabled=False, notify_email_enabled=False)
+        app.action("status", fake_bridge, db)
+        body2 = shown[-1][1]
+        assert "额度上报：已关闭" in body2 and "邮件通知：已关闭" in body2
+        assert "disabled" not in body2
+
+        # Case 3: Non-Codex/AGY agent -> unsupported localized in zh-CN.
+        cfg.update(agents={"claude_code": {}}, quota_report_enabled=True)
+        app.action("status", fake_bridge, db)
+        body3 = shown[-1][1]
+        assert "额度上报：不支持" in body3
+        assert "unsupported" not in body3
+    finally:
+        db.close()
+
+
+def test_tray_runtime_error_codes_localized_and_complete():
+    import json
+    en = json.loads((bridge.ROOT / "locales/en.json").read_text(encoding="utf8"))
+    zh = json.loads((bridge.ROOT / "locales/zh-CN.json").read_text(encoding="utf8"))
+    reason_keys = {k.removeprefix("reason.") for k in en if k.startswith("reason.")} - {"UNKNOWN"}
+    assert tray.REASON_CODES == reason_keys
+
+    en_unknown = en["reason.UNKNOWN"]
+    zh_unknown = zh["reason.UNKNOWN"]
+    for code in ("CHAT_NOT_STARTED", "TURN_UNCONFIRMED", "EMPTY_RESULT",
+                 "ORCA_UNCONFIRMED", "PROMPT_FILE_MODIFIED", "UPLOAD_FILE_CHANGED",
+                 "SNAPSHOT_CHANGED", "TARGET_CHANGED", "RESULT_FORMAT_ERROR"):
+        en_msg = tray.review_summary(code, "en")
+        zh_msg = tray.review_summary(code, "zh-CN")
+        assert en_msg != en_unknown and en_msg != "reason." + code
+        assert zh_msg != zh_unknown and zh_msg != "reason." + code
+
+    assert "Chat" in tray.review_summary("CHAT_NOT_STARTED", "en")
+    assert "Chat" in tray.review_summary("CHAT_NOT_STARTED", "zh-CN")
+    assert "turn" in tray.review_summary("TURN_UNCONFIRMED", "en").lower()
+    assert "轮次" in tray.review_summary("TURN_UNCONFIRMED", "zh-CN") or "执行" in tray.review_summary("TURN_UNCONFIRMED", "zh-CN")
+    assert "empty" in tray.review_summary("EMPTY_RESULT", "en").lower()
+    assert "空" in tray.review_summary("EMPTY_RESULT", "zh-CN")

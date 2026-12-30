@@ -255,8 +255,14 @@ def is_empty_template(root, path):
         except (Block, OSError):
             pass
     try:
-        data = yaml.safe_load(raw.decode("utf-8-sig"))
-    except (UnicodeError, yaml.YAMLError):
+        text = raw.decode("utf-8-sig")
+    except UnicodeError:
+        return False
+    if not text.strip():
+        return True
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError:
         return False
     if not isinstance(data, dict):
         return False

@@ -603,19 +603,33 @@ class Bridge:
         return len(rows)
 
 
-def main():
-    i18n.set_language(i18n.detect_language(ROOT))
-    parser = argparse.ArgumentParser()
+class _HelpFormatter(argparse.HelpFormatter):
+    def add_usage(self, usage, actions, groups, prefix=None):
+        if prefix is None:
+            prefix = t("bridge.help.usage")
+        return super().add_usage(usage, actions, groups, prefix=prefix)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(add_help=False, formatter_class=_HelpFormatter)
+    parser._optionals.title = t("bridge.help.options")
+    parser.add_argument("-h", "--help", action="help", default=argparse.SUPPRESS,
+                        help=t("bridge.help.help"))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--init", action="store_true", help=t("bridge.help.init"))
     mode.add_argument("--doctor", action="store_true", help=t("bridge.help.doctor"))
-    mode.add_argument("--once", action="store_true")
-    mode.add_argument("--close-review", metavar="ID")
+    mode.add_argument("--once", action="store_true", help=t("bridge.help.once"))
+    mode.add_argument("--close-review", metavar="ID", help=t("bridge.help.close_review"))
     mode.add_argument("--report-quota", action="store_true", help=t("bridge.help.report_quota"))
     mode.add_argument("--auth-gmail", action="store_true", help=t("bridge.help.auth_gmail"))
     mode.add_argument("--test-notify", action="store_true", help=t("bridge.help.test_notify"))
     parser.add_argument("--pause", action="store_true", help=argparse.SUPPRESS)
-    args = parser.parse_args()
+    return parser
+
+
+def main():
+    i18n.set_language(i18n.detect_language(ROOT))
+    args = build_parser().parse_args()
     inherit_proxy(ROOT)
     if args.init or args.doctor:
         import setup_tools
