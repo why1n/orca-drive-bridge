@@ -1,3 +1,8 @@
+> **Archived (v0.4.1 — 2026-12-31)**
+>
+> This project is feature-complete at **v0.4.1** (389 tests passing, bilingual Windows release) and is now **archived (read-only)**.
+> It served as a complete end-to-end experiment in zero-port, zero-API cloud-drive orchestration for Orca. For personal workflows, invoking native coding agent CLIs directly has proven simpler and lighter, so no further updates are planned.
+
 English | [简体中文](README.zh-CN.md)
 
 # Orca Drive Bridge
